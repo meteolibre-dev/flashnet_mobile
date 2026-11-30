@@ -11,8 +11,8 @@ model (0.05° / 3h, 24h rollout), based on [lightning-server-go](../lightning-se
 | **Bucket** | `gs://inference_result_meteolibre_forecast` | `gs://inference_result_flashedges_forecast` |
 | **Layout** | `forecasts/YYYY-MM-DD/{run}/forecast_{ts}_{band}.tiff` | `forecasts/YYYY-MM-DD/YYYY-MM-DD_HH-MM/forecast_{ts}_{band}.tiff` + `forecasts/latest.json` |
 | **Bands** | lightning, radar, sat_ch0–2 | `radar` (dBZ), `sat_ir11` (IR 11.2µm °C), `t2m` (2m temp °C), `wind_speed` (10m wind m/s) — single-band `float32` COGs |
-| **Bounds** | Europe (-10, 33, 33, 65) | Pan-Europe (-25, 28, 48, 72) |
-| **Raster size** | ~4000×4000 | 1460×880 |
+| **Bounds** | Europe (-10, 33, 33, 65) | Full CERRA (-58.5, 20.0, 74.5, 75.5) |
+| **Raster size** | ~4000×4000 | 2660×1110 |
 
 ### Bands & colormaps
 

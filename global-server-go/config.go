@@ -53,18 +53,18 @@ type BandConfig struct {
 	colormap *[256][4]byte // pre-computed 256-entry RGBA LUT
 }
 
-// Region bounds for point queries — RegionalFlash pan-European 0.05° EPSG:4326 grid.
+// Region bounds for point queries — full RegionalFlash CERRA EPSG:4326 footprint.
 var Region = struct {
 	West, North, East, South float64
 }{
-	West:  -25.0,
-	North: 72.0,
-	East:  48.0,
-	South: 28.0,
+	West:  -58.5,
+	North: 75.5,
+	East:  74.5,
+	South: 20.0,
 }
 
-// Default bounds for RegionalFlash Europe [west, south, east, north]
-var defaultBounds = [4]float64{-25.0, 28.0, 48.0, 72.0}
+// Default bounds for RegionalFlash [west, south, east, north]
+var defaultBounds = [4]float64{-58.5, 20.0, 74.5, 75.5}
 
 // BANDS maps canonical logical band name → config.
 //
