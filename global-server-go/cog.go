@@ -98,6 +98,29 @@ func (p *COGPool) Open(url string) (*GdalDataset, error) {
 	return ds, nil
 }
 
+// Evict closes and removes a single URL from the pool (e.g. after a read error
+// caused by a file being overwritten in GCS).
+func (p *COGPool) Evict(url string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if entry, ok := p.entries[url]; ok {
+		entry.ds.Close()
+		delete(p.entries, url)
+	}
+}
+
+// Clear closes and removes every cached GDAL dataset handle.
+func (p *COGPool) Clear() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := len(p.entries)
+	for k, v := range p.entries {
+		v.ds.Close()
+		delete(p.entries, k)
+	}
+	return n
+}
+
 // ---------------------------------------------------------------------------
 // COG metadata
 // ---------------------------------------------------------------------------

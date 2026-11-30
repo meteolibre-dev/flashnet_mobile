@@ -317,6 +317,8 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		data, nodata, err := readTile(url, cfg.BandIndex, z, x, y, 256)
 		if err != nil {
+			// Evict potentially stale GDAL handle (e.g. overwritten COG) before retry
+			cogPool.Evict(url)
 			if attempt < maxRetries-1 {
 				log.Printf("Retry %d for tile %d/%d/%d band=%s: %v", attempt+1, z, x, y, canonicalBand, err)
 				time.Sleep(time.Duration(500*(attempt+1)) * time.Millisecond)
@@ -775,7 +777,8 @@ func handleCacheStats(w http.ResponseWriter, r *http.Request) {
 func handleCacheClear(w http.ResponseWriter, r *http.Request) {
 	setNoStore(w)
 	count := tileCache.InvalidateAll()
-	writeJSON(w, 200, map[string]int{"cleared": count})
+	cogsClosed := cogPool.Clear()
+	writeJSON(w, 200, map[string]int{"cleared": count, "cogs_closed": cogsClosed})
 }
 
 // ---------------------------------------------------------------------------
