@@ -54,6 +54,8 @@ func init() {
 			lut = buildRGBAFromRGB(&viridisLUT, cfg.Invert)
 		case "plasma":
 			lut = buildRGBAFromRGB(&plasmaLUT, cfg.Invert)
+		case "temperature":
+			lut = buildTemperatureLUT(cfg.Invert)
 		case "ir_enhanced":
 			// Satellite IR: two-segment stretch over the spectral→greys palette
 			// (see buildIREnhancedLUT).
@@ -164,6 +166,47 @@ func buildGreyscaleLUT(invert bool) [256][4]byte {
 	return lut
 }
 
+// buildTemperatureLUT builds a smooth meteorological 2m-temperature palette
+// (deep violet → cold blue → freezing cyan → mild green → warm yellow → hot
+// orange-red → extreme crimson). Designed for -20..+40°C so the 0°C freezing
+// transition falls cleanly on the cyan/ice-blue stop (pos = 1/3).
+func buildTemperatureLUT(invert bool) [256][4]byte {
+	type stop struct {
+		pos float64
+		rgb [3]float64
+	}
+	stops := []stop{
+		{0.000, [3]float64{98, 25, 145}},  // -20°C deep arctic violet
+		{0.167, [3]float64{35, 70, 195}},  // -10°C cold blue
+		{0.333, [3]float64{0, 185, 245}},  //   0°C freezing cyan
+		{0.500, [3]float64{40, 200, 90}},  // +10°C mild green
+		{0.667, [3]float64{250, 225, 40}}, // +20°C warm yellow
+		{0.833, [3]float64{245, 95, 20}},  // +30°C hot orange-red
+		{1.000, [3]float64{155, 0, 45}},   // +40°C extreme crimson
+	}
+
+	var lut [256][4]byte
+	for i := 0; i < 256; i++ {
+		t := float64(i) / 255.0
+		if invert {
+			t = 1.0 - t
+		}
+		var r, g, b float64
+		for s := 0; s < len(stops)-1; s++ {
+			a, z := stops[s], stops[s+1]
+			if t >= a.pos && t <= z.pos {
+				f := (t - a.pos) / (z.pos - a.pos)
+				r = a.rgb[0] + f*(z.rgb[0]-a.rgb[0])
+				g = a.rgb[1] + f*(z.rgb[1]-a.rgb[1])
+				b = a.rgb[2] + f*(z.rgb[2]-a.rgb[2])
+				break
+			}
+		}
+		lut[i] = [4]byte{byte(math.Round(r)), byte(math.Round(g)), byte(math.Round(b)), 255}
+	}
+	return lut
+}
+
 // Segment lengths inside irEnhancedLUT (spectral = cold end incl. black,
 // greys = warm end). The palette's own spectral↔greys transition falls at
 // src index ~163.
@@ -179,46 +222,70 @@ const (
 //
 // example (https://trollimage.readthedocs.io/en/latest/colormap.html):
 //
+// When invert == false (scaled counts where high = cold cloud top):
 //   - [min, split]  (warm: surfaces, light cloud) → greyscale ramp:
 //     darkest grey at min → lightest grey at split
 //   - (split, max]  (cold: cloud tops) → spectral ramp:
 //     navy at split → red → black at max
 //
-// A single linear stretch cannot do this: the palette's greys segment covers
-// only ~36% of its length, so it must be stretched over the warm data range
-// and the spectral segment compressed over the cold range, or mid-range
-// values (oceans) would land in the navy transition zone.
+// When invert == true (brightness temperature in °C/K where low = cold cloud top):
+//   - [min, split]  (cold: cloud tops) → spectral ramp:
+//     black at min → red → navy at split
+//   - (split, max]  (warm: surfaces, light cloud) → greyscale ramp:
+//     lightest grey at split → darkest grey at max
+//
+// In both orientations, `split` is always expressed directly in physical data
+// units (e.g. -20°C for sat_ir11).
 func buildIREnhancedLUT(min, max, split float64, invert bool) [256][4]byte {
 	// sane fallbacks
 	if max <= min {
 		max = min + 1
 	}
 	if split <= min || split >= max {
-		split = min + 0.6*(max-min)
+		if invert {
+			split = min + 0.4*(max-min)
+		} else {
+			split = min + 0.6*(max-min)
+		}
 	}
 
 	var lut [256][4]byte
 	for i := 0; i < 256; i++ {
 		v := min + float64(i)/255.0*(max-min)
 		var srcIdx int
-		if v <= split {
-			// warm segment → greys (dark at min, light at split)
-			f := (v - min) / (split - min)
-			srcIdx = 255 - int(math.Round(f*float64(irGreysLen-1)))
+		if invert {
+			// Brightness temperature polarity: low/negative = cold, high = warm.
+			if v <= split {
+				// cold segment → spectral (black at min, navy at split)
+				f := (v - min) / (split - min)
+				srcIdx = int(math.Round(f * float64(irSpectralLen-1)))
+			} else {
+				// warm segment → greys (light at split, dark at max)
+				f := (v - split) / (max - split)
+				srcIdx = irSpectralLen + int(math.Round(f*float64(irGreysLen-1)))
+			}
 		} else {
-			// cold segment → spectral (navy at split, black at max)
-			f := (v - split) / (max - split)
-			srcIdx = irSpectralLen - 1 - int(math.Round(f*float64(irSpectralLen-1)))
+			// Count polarity: low = warm, high = cold.
+			if v <= split {
+				// warm segment → greys (dark at min, light at split)
+				f := (v - min) / (split - min)
+				srcIdx = 255 - int(math.Round(f*float64(irGreysLen-1)))
+			} else {
+				// cold segment → spectral (navy at split, black at max)
+				f := (v - split) / (max - split)
+				srcIdx = irSpectralLen - 1 - int(math.Round(f*float64(irSpectralLen-1)))
+			}
+		}
+		if srcIdx < 0 {
+			srcIdx = 0
+		}
+		if srcIdx > 255 {
+			srcIdx = 255
 		}
 		c := irEnhancedLUT[srcIdx]
 		lut[i] = [4]byte{c[0], c[1], c[2], 255}
 	}
 
-	if invert {
-		for i, j := 0, 255; i < j; i, j = i+1, j-1 {
-			lut[i], lut[j] = lut[j], lut[i]
-		}
-	}
 	return lut
 }
 

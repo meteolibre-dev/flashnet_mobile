@@ -20,7 +20,7 @@ import (
 //   - nodata: pointer to nodata value (nil if none)
 //   - tileSize: typically 256
 func generateTileRGBA(data []float32, band string, nodata *float64, tileSize int) *[256 * 256 * 4]byte {
-	cfg, ok := BANDS[band]
+	_, cfg, ok := resolveBand(band)
 	if !ok {
 		return nil
 	}
@@ -40,7 +40,7 @@ func generateTileRGBA(data []float32, band string, nodata *float64, tileSize int
 		}
 	}
 
-	renderGenericTile(data, rgba, nodataMask, cfg, tileSize)
+	renderGenericTile(data, rgba, nodataMask, cfg)
 
 	// Convert to fixed-size array
 	var result [256 * 256 * 4]byte
@@ -48,9 +48,10 @@ func generateTileRGBA(data []float32, band string, nodata *float64, tileSize int
 	return &result
 }
 
-// renderGenericTile applies a pre-computed colormap LUT (viridis/plasma/
-// greyscale/ir_enhanced) or a grayscale fallback.
-func renderGenericTile(data []float32, rgba []byte, nodataMask []bool, cfg *BandConfig, tileSize int) {
+// renderGenericTile applies a pre-computed colormap LUT (radar_rain,
+// ir_enhanced, temperature, plasma, viridis, greyscale) or a grayscale
+// fallback into rgba (len(data)*4 bytes).
+func renderGenericTile(data []float32, rgba []byte, nodataMask []bool, cfg *BandConfig) {
 	range_ := cfg.Max - cfg.Min
 	if range_ == 0 {
 		range_ = 1
@@ -65,7 +66,7 @@ func renderGenericTile(data []float32, rgba []byte, nodataMask []bool, cfg *Band
 				writeNodata(rgba, off, cfg)
 				continue
 			}
-			if v == 0 {
+			if cfg.TransparentBelowMin && float64(v) <= cfg.Min {
 				rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = 0, 0, 0, 0
 				continue
 			}
@@ -89,8 +90,7 @@ func renderGenericTile(data []float32, rgba []byte, nodataMask []bool, cfg *Band
 			continue
 		}
 
-		// Convert to uint8 first (matches Python's .astype(np.uint8)).
-		// Tiny interpolated values truncate to 0 → transparent.
+		// Convert to uint8 index across [Min, Max].
 		clipped := v
 		if clipped < float32(cfg.Min) {
 			clipped = float32(cfg.Min)
@@ -100,7 +100,7 @@ func renderGenericTile(data []float32, rgba []byte, nodataMask []bool, cfg *Band
 		}
 		normalized := uint8((float64(clipped) - cfg.Min) / range_ * 255.0)
 
-		if normalized == 0 {
+		if cfg.TransparentBelowMin && normalized == 0 {
 			rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = 0, 0, 0, 0
 			continue
 		}

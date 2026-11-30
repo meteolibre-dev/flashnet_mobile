@@ -1,59 +1,48 @@
 # global-server-go
 
-High-performance COG tile server for the **global weather model** (0.1° / 1h),
-based on [lightning-server-go](../lightning-server-go) (which serves the local
-1km/10min model).
+High-performance COG tile server for the **RegionalFlash** pan-European weather
+model (0.05° / 3h, 24h rollout), based on [lightning-server-go](../lightning-server-go).
 
-## What's different from lightning-server-go
+## RegionalFlash layout & bands
 
-| | lightning-server-go (local model) | global-server-go (this) |
+| | lightning-server-go (local model) | global-server-go (RegionalFlash) |
 |---|---|---|
-| **Model** | Local 1 km / 10 min | Global 0.1° / 1 h |
+| **Model** | Local 1 km / 10 min | RegionalFlash Europe 0.05° / 3 h |
 | **Bucket** | `gs://inference_result_meteolibre_forecast` | `gs://inference_result_flashedges_forecast` |
-| **Layout** | `forecasts/YYYY-MM-DD/{run}/forecast_{ts}_{band}.tiff` | `forecasts/YYYYMMDD/YYYYMMDD_HHMM/forecast_{ts}_{band}.tif` |
-| **Bands** | lightning, radar, sat_ch0–2 (one band per file) | `sat_ch0` (IR) + `sat_ch1` (VIS) in `forecast_{ts}_sat.tif`; `radar_dbz` as band 3 of the same file (v2 6-ch configs only); 7 `metar_*` bands (tmpc, dwpc, mslp, cloud_cover, p01m, wind_u, wind_v) in `forecast_{ts}_metar.tif` |
-| **Bounds** | Europe (-10, 33, 33, 65) | Global (-180, -90, 180, 90) |
-| **Raster size** | ~4000×4000 | 3600×1800 |
+| **Layout** | `forecasts/YYYY-MM-DD/{run}/forecast_{ts}_{band}.tiff` | `forecasts/YYYY-MM-DD/YYYY-MM-DD_HH-MM/forecast_{ts}_{band}.tiff` + `forecasts/latest.json` |
+| **Bands** | lightning, radar, sat_ch0–2 | `radar` (dBZ), `sat_ir11` (IR 11.2µm °C), `t2m` (2m temp °C), `wind_speed` (10m wind m/s) — single-band `float32` COGs |
+| **Bounds** | Europe (-10, 33, 33, 65) | Pan-Europe (-25, 28, 48, 72) |
+| **Raster size** | ~4000×4000 | 1460×880 |
 
-The `metar` COGs are served since v1.1: logical bands `metar_tmpc`,
-`metar_dwpc`, `metar_mslp`, `metar_cloud_cover`, `metar_p01m`,
-`metar_wind_u`, `metar_wind_v` (raster bands 1-7, same order as the dataset
-generator's `METAR_FEATURES`).
+### Bands & colormaps
 
-The `radar_dbz` channel is served since v1.2: on v2 6-channel model configs
-the backend writes the radar reflectivity forecast (OPERA+MRMS DBZH, clamped
-to [-5, 65] dBZ) as **raster band 3** of `forecast_{ts}_sat.tif`, NaN
-outside the OPERA+MRMS coverage union (Europe + US). It renders with the
-operational rain-rate colorbar shared with lightning-server-go
-(palette_radar_35.py: light cyan → green → yellow → orange → red → pink)
-mapped through the Z-R relation over 5–65 dBZ; dry echoes (< 5 dBZ) are
-transparent, and **no-coverage pixels render grey** (`#9e9e9e`, override
-with `BAND_RADAR_DBZ_NODATA_COLOR`, any `#RRGGBB[AA]`). Old v1 runs (2-band
-sat COGs) report the band but serve fully grey tiles / null point values
-instead of failing.
+- **`radar`** (`forecast_{obs_ts}_radar.tiff`, valid at `t0 + 3k + 2h`): OPERA
+  radar reflectivity in `dBZ` (`5..65 dBZ`), rendered with the operational
+  `radar_rain` colorbar (`palette_radar_35.py` via Marshall-Palmer Z-R). Dry
+  echoes `< 5 dBZ` render transparent (`transparent_below_min: true`); pixels
+  outside OPERA coverage (`NaN`) render grey (`#9e9e9e`, override with
+  `BAND_RADAR_NODATA_COLOR`).
+- **`sat_ir11`** (`forecast_{obs_ts}_sat_ir11.tiff`, valid at `t0 + 3k + 2h`):
+  SatWeave IR 11.2µm brightness temperature in `°C` (`-75..+35°C`), rendered
+  with the two-segment `ir_enhanced` palette (`Invert=true`, cold cloud tops
+  `≤ -20°C` on the spectral ramp, warm surfaces/low clouds `> -20°C` on the
+  greyscale ramp; tune split with `BAND_SAT_IR11_SPLIT`).
+- **`t2m`** (`forecast_{cerra_ts}_t2m.tiff`, valid at `t0 + 3k`): 2m
+  temperature in `°C` (`-20..+40°C`), rendered with the `temperature`
+  meteorological palette (violet → blue → cyan at `0°C` → green → yellow →
+  orange → crimson).
+- **`wind_speed`** (`forecast_{cerra_ts}_wind_speed.tiff`, valid at `t0 + 3k`):
+  10m wind speed in `m/s` (`0..30 m/s`), rendered with `plasma`.
 
-Because both channels live in the same GeoTIFF, every COG read takes a
-1-based `bandIndex` parameter (IR = 1, VIS = 2, radar = 3) — this is the main code
-change vs the lightning server.
+Legacy global-model aliases (`radar_dbz → radar`, `sat_ch0 → sat_ir11`,
+`metar_tmpc → t2m`) are also accepted on tile/info/point/preview endpoints for
+backward compatibility.
 
-## Satellite palettes
-
-The GMGSI channels are stored ~like Kelvin in a 0..255 uint8-equivalent range
-(see the dataset generator): `sat_ch0` (LWIR) is low value = cold cloud top /
-high value = warm surface, `sat_ch1` (VIS) is reflectance-like (high = bright
-cloud). They are rendered with standard satellite palettes:
-
-- **`sat_ch0` (IR)** — enhanced IR in two segments (like trollimage's
-  ["spectral + greys" example](https://trollimage.readthedocs.io/en/latest/colormap.html)):
-  GMGSI LWIR is stored as dimensionless 0–255 display-convention counts
-  (high = cold/bright cloud top — verified on real data: Sahara ≈ 20, ITCZ
-  storm tops ≈ 220). Values ≤ `BAND_SAT_CH0_SPLIT` (150 — warm surfaces &
-  light cloud) render on the greyscale ramp, values above (cold cloud tops)
-  on the spectral ramp ending black/red at 230 counts; counts < 10 are
-  polar-cap sensor fill → transparent. The palette itself was extracted from
-  the reference colorbar (`../colorbar.png`) with
-  `scripts/extract_ir_colormap.py`.
-- **`sat_ch1` (VIS)** — plain greyscale (`greyscale`), bright clouds → white.
+Because RegionalFlash timestamps each variable with its exact UTC valid time
+(`t0 + 3k` for `t2m`/`wind_speed`, `t0 + 3k + 2h` for `radar`/`sat_ir11`),
+`/available` returns all 16 timestamps with per-timestamp `available_bands`,
+and supports `?band=<name>` filtering to return only timestamps valid for a
+specific variable.
 
 ## Anonymous fallback
 
@@ -87,12 +76,13 @@ Requires Go 1.22+ and `libgdal-dev` (cgo).
 | `TILE_CACHE_MAX_SIZE` | `2000` | Max LRU tile cache entries |
 | `COG_POOL_MAX_SIZE` | `50` | Max open GDAL datasets |
 | `GDAL_CACHEMAX` | `500` | GDAL internal cache (MB) |
-| `BAND_SAT_CH0_MIN/MAX` | `10` / `230` | IR (LWIR counts, high = cold) render range override |
-| `BAND_SAT_CH0_SPLIT` | `150` | IR greys↔spectral segment boundary (counts) |
-| `BAND_SAT_CH1_MIN/MAX` | `-35` / `250` | VIS render range override |
-| `BAND_<NAME>_COLORMAP` | per band | Colormap override: `viridis`, `plasma`, `greyscale`, `ir_enhanced`, `radar_rain` |
+| `BAND_SAT_IR11_MIN/MAX` | `-75` / `35` | IR 11.2µm (°C, low = cold) render range override |
+| `BAND_SAT_IR11_SPLIT` | `-20` | IR cold-spectral ↔ warm-greys boundary (°C) |
+| `BAND_T2M_MIN/MAX` | `-20` / `40` | 2m temperature (°C) render range override |
+| `BAND_WIND_SPEED_MIN/MAX` | `0` / `30` | 10m wind speed (m/s) render range override |
+| `BAND_<NAME>_COLORMAP` | per band | Colormap override: `radar_rain`, `ir_enhanced`, `temperature`, `plasma`, `viridis`, `greyscale` |
 | `BAND_<NAME>_INVERT` | per band | Flip a band's colormap direction (`true`/`false`) |
-| `BAND_<NAME>_NODATA_COLOR` | per band | No-data (NaN) color, `#RRGGBB[AA]`; empty = transparent. Default set only for `radar_dbz` |
+| `BAND_<NAME>_NODATA_COLOR` | per band | No-data (NaN) color, `#RRGGBB[AA]`; empty = transparent. Default `#9e9e9e` set for `radar` |
 | `GCS_ANONYMOUS` | — | Force unauthenticated GCS access |
 | `GCP_CREDENTIALS_B64` | — | Base64 service account JSON (Cloud Run) |
 | `AIRPORTS_AWC_URL` | AWC bulk cache URL | Fallback source for the live station list |

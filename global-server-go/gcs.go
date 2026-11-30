@@ -95,51 +95,63 @@ func getGCSService() *storagev1.Service {
 // URL building
 // ---------------------------------------------------------------------------
 
-// forecast_{YYYYMMDDHHMM}_{fileband}.tif — global model uses .tif extension.
-var forecastFileRe = regexp.MustCompile(`forecast_(\d{12})_([^.]+)\.tif$`)
-var forecastFileReFlat = regexp.MustCompile(`forecasts/[^/]+/forecast_(\d{12})_([^.]+)\.tif$`)
+// RegionalFlash writes single-band COGs using dashed date/run folders and the
+// .tiff extension:
+//
+//	forecasts/YYYY-MM-DD/YYYY-MM-DD_HH-MM/forecast_{YYYYMMDDHHMM}_{band}.tiff
+var runFolderRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}$`)
+var forecastFileRe = regexp.MustCompile(`forecast_(\d{12})_([^.]+)\.tiff$`)
+var forecastFileReFlat = regexp.MustCompile(`forecasts/[^/]+/forecast_(\d{12})_([^.]+)\.tiff$`)
+var forecastNestedRe = regexp.MustCompile(`^forecasts/(\d{4}-\d{2}-\d{2})/(\d{4}-\d{2}-\d{2}_\d{2}-\d{2})/forecast_(\d{12})_([^.]+)\.tiff$`)
 
-// forecastNestedRe matches the compact run-folder layout:
-// forecasts/YYYYMMDD/YYYYMMDD_HHMM/forecast_{ts}_{band}.tif
-var forecastNestedRe = regexp.MustCompile(`^forecasts/(\d{8})/(\d{8}_\d{4})/forecast_(\d{12})_([^.]+)\.tif$`)
-
-// getCOGUrl generates the /vsigs/ URL for a given timestamp and logical band
-// (e.g. "sat_ch0" → forecast_{ts}_sat.tif).
-// When run_time is provided, it builds the path directly (skipping GCS scan).
-func getCOGUrl(timestamp, band, runTime string) string {
-	bucket := getBucketName()
-	fileBand := "sat"
-	if cfg, ok := BANDS[band]; ok {
+// cogBlobPath builds the bucket-relative object path for a RegionalFlash COG.
+func cogBlobPath(timestamp, band, runTime string) string {
+	fileBand := band
+	if _, cfg, ok := resolveBand(band); ok {
 		fileBand = cfg.FileBand
 	}
 
 	if runTime != "" {
 		runDate := extractRunDate(runTime)
-		return buildVSUrl(bucket, fmt.Sprintf("forecasts/%s/%s/forecast_%s_%s.tif",
-			runDate, runTime, timestamp, fileBand))
+		return fmt.Sprintf("forecasts/%s/%s/forecast_%s_%s.tiff",
+			runDate, runTime, timestamp, fileBand)
 	}
 
-	// Fallback: discover subfolder via GCS scan
+	// Fallback: discover run subfolder via GCS scan
 	if h5Sub, ok := findH5Subfolder(timestamp); ok {
 		runDate := extractRunDate(h5Sub)
-		return buildVSUrl(bucket, fmt.Sprintf("forecasts/%s/%s/forecast_%s_%s.tif",
-			runDate, h5Sub, timestamp, fileBand))
+		return fmt.Sprintf("forecasts/%s/%s/forecast_%s_%s.tiff",
+			runDate, h5Sub, timestamp, fileBand)
 	}
 
-	// Fallback to flat layout
-	dateFolder := timestamp[:8]
-	return buildVSUrl(bucket, fmt.Sprintf("forecasts/%s/forecast_%s_%s.tif",
-		dateFolder, timestamp, fileBand))
+	// Fallback to flat dashed date layout
+	dateFolder := dashedDateFromTimestamp(timestamp)
+	return fmt.Sprintf("forecasts/%s/forecast_%s_%s.tiff",
+		dateFolder, timestamp, fileBand)
 }
 
-// findH5Subfolder finds the run subfolder (YYYYMMDD_HHMM) for a given forecast
-// timestamp. Searches the timestamp's date folder and the two previous days.
+func dashedDateFromTimestamp(ts string) string {
+	if len(ts) >= 8 {
+		return fmt.Sprintf("%s-%s-%s", ts[:4], ts[4:6], ts[6:8])
+	}
+	return ts
+}
+
+// getCOGUrl generates the /vsigs/ (or /vsicurl/) URL for a given timestamp and
+// logical band (e.g. "radar" → forecast_{ts}_radar.tiff).
+// When run_time is provided, it builds the path directly (skipping GCS scan).
+func getCOGUrl(timestamp, band, runTime string) string {
+	return buildVSUrl(getBucketName(), cogBlobPath(timestamp, band, runTime))
+}
+
+// findH5Subfolder finds the latest run subfolder (YYYY-MM-DD_HH-MM) for a given
+// forecast timestamp. Searches the timestamp's date folder and the two previous days.
 func findH5Subfolder(timestamp string) (string, bool) {
 	if v, ok := tsToH5Subfolder.Load(timestamp); ok {
 		return v.(string), true
 	}
 
-	tsDate := fmt.Sprintf("%s-%s-%s", timestamp[:4], timestamp[4:6], timestamp[6:8])
+	tsDate := dashedDateFromTimestamp(timestamp)
 	tsDt, err := time.Parse("2006-01-02", tsDate)
 	if err != nil {
 		return "", false
@@ -149,10 +161,10 @@ func findH5Subfolder(timestamp string) (string, bool) {
 	svc := getGCSService()
 	ctx := context.Background()
 
-	// Search timestamp's own date and two previous days.
-	// NOTE: this bucket uses compact date folders (forecasts/YYYYMMDD/).
+	var bestSub string
+	// Search timestamp's own date and two previous days (dashed forecasts/YYYY-MM-DD/).
 	for offset := 0; offset < 3; offset++ {
-		dateFolder := tsDt.AddDate(0, 0, -offset).Format("20060102")
+		dateFolder := tsDt.AddDate(0, 0, -offset).Format("2006-01-02")
 		prefix := fmt.Sprintf("forecasts/%s/", dateFolder)
 
 		resp, err := svc.Objects.List(bucket).Prefix(prefix).MaxResults(1000).Context(ctx).Do()
@@ -162,22 +174,18 @@ func findH5Subfolder(timestamp string) (string, bool) {
 		}
 
 		for _, obj := range resp.Items {
-			// Compact run-folder layout: forecasts/YYYYMMDD/{run}/forecast_{ts}_{band}.tif
+			// Nested run-folder layout: forecasts/YYYY-MM-DD/YYYY-MM-DD_HH-MM/forecast_{ts}_{band}.tiff
 			if m := forecastNestedRe.FindStringSubmatch(obj.Name); m != nil && m[3] == timestamp {
-				tsToH5Subfolder.Store(timestamp, m[2])
-				return m[2], true
-			}
-			// Legacy flat layout: forecasts/YYYYMMDD/forecast_{ts}_{band}.tif
-			if m := forecastFileReFlat.FindStringSubmatch(obj.Name); m != nil && m[1] == timestamp {
-				rest := strings.TrimPrefix(obj.Name, prefix)
-				parts := strings.SplitN(rest, "/", 2)
-				if len(parts) > 1 {
-					sub := parts[0]
-					tsToH5Subfolder.Store(timestamp, sub)
-					return sub, true
+				if m[2] > bestSub {
+					bestSub = m[2]
 				}
 			}
 		}
+	}
+
+	if bestSub != "" {
+		tsToH5Subfolder.Store(timestamp, bestSub)
+		return bestSub, true
 	}
 
 	return "", false
@@ -189,22 +197,7 @@ func verifyCogFileReady(timestamp, band, runTime string) bool {
 	svc := getGCSService()
 	ctx := context.Background()
 
-	fileBand := "sat"
-	if cfg, ok := BANDS[band]; ok {
-		fileBand = cfg.FileBand
-	}
-
-	var blobName string
-	if runTime != "" {
-		runDate := extractRunDate(runTime)
-		blobName = fmt.Sprintf("forecasts/%s/%s/forecast_%s_%s.tif", runDate, runTime, timestamp, fileBand)
-	} else if h5Sub, ok := findH5Subfolder(timestamp); ok {
-		runDate := extractRunDate(h5Sub)
-		blobName = fmt.Sprintf("forecasts/%s/%s/forecast_%s_%s.tif", runDate, h5Sub, timestamp, fileBand)
-	} else {
-		dateFolder := timestamp[:8]
-		blobName = fmt.Sprintf("forecasts/%s/forecast_%s_%s.tif", dateFolder, timestamp, fileBand)
-	}
+	blobName := cogBlobPath(timestamp, band, runTime)
 
 	for attempt := 0; attempt < 3; attempt++ {
 		obj, err := svc.Objects.Get(bucket, blobName).Context(ctx).Do()
@@ -274,16 +267,77 @@ type HistoryDateResponse struct {
 	TotalTimesteps int          `json:"total_timesteps"`
 }
 
-// fileBandFilter resolves the `band` query parameter (logical band name, a
-// file band suffix, or "any") to the file band suffix used to filter files.
+// fileBandFilter resolves the `band` query parameter (canonical band name,
+// legacy alias, file band suffix, or "any") to the file band suffix used to
+// filter files.
 func fileBandFilter(band string) string {
 	if band == "any" || band == "" {
 		return "any"
 	}
-	if cfg, ok := BANDS[band]; ok {
+	if _, cfg, ok := resolveBand(band); ok {
 		return cfg.FileBand
 	}
 	return band // treat as a raw file band suffix
+}
+
+// ---------------------------------------------------------------------------
+// RegionalFlash atomic manifest (forecasts/latest.json)
+// ---------------------------------------------------------------------------
+
+type latestManifest struct {
+	RunID string `json:"run_id"`
+	Steps []struct {
+		Files map[string]struct {
+			Filename string `json:"filename"`
+		} `json:"files"`
+	} `json:"steps"`
+}
+
+// parseLatestManifest parses RegionalFlash's forecasts/latest.json payload into
+// (runID, timestamp → set of file bands).
+func parseLatestManifest(body []byte) (string, map[string]map[string]bool, bool) {
+	var mf latestManifest
+	if err := json.Unmarshal(body, &mf); err != nil {
+		return "", nil, false
+	}
+	if !runFolderRe.MatchString(mf.RunID) || len(mf.Steps) == 0 {
+		return "", nil, false
+	}
+
+	tsBands := make(map[string]map[string]bool)
+	for _, step := range mf.Steps {
+		for _, f := range step.Files {
+			m := forecastFileRe.FindStringSubmatch(f.Filename)
+			if m == nil {
+				continue
+			}
+			ts, foundBand := m[1], m[2]
+			if tsBands[ts] == nil {
+				tsBands[ts] = make(map[string]bool)
+			}
+			tsBands[ts][foundBand] = true
+		}
+	}
+	if len(tsBands) == 0 {
+		return "", nil, false
+	}
+	return mf.RunID, tsBands, true
+}
+
+// readLatestManifest fetches forecasts/latest.json (written atomically by
+// RegionalFlash once every COG in the run has finished uploading).
+func readLatestManifest(ctx context.Context, svc *storagev1.Service, bucket string) (string, map[string]map[string]bool, bool) {
+	resp, err := svc.Objects.Get(bucket, "forecasts/latest.json").Context(ctx).Download()
+	if err != nil {
+		return "", nil, false
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", nil, false
+	}
+	return parseLatestManifest(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -294,94 +348,105 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 	bucket := getBucketName()
 	svc := getGCSService()
 	now := time.Now().UTC()
-
-	// Step 1: collect all run subfolders across the scanned day range
-	var allRunSubfolders []string
-	var flatPrefixFallback string
-
-	for i := -1; i < days; i++ {
-		d := now.AddDate(0, 0, i)
-		// Compact date folder: forecasts/YYYYMMDD/
-		dateFolder := d.Format("20060102")
-		datePrefix := fmt.Sprintf("forecasts/%s/", dateFolder)
-
-		// Use delimiter to list ALL subfolders (runs) for this date.
-		// No MaxResults limit here — we need every run subfolder so we can
-		// pick the globally-latest one.
-		resp, err := svc.Objects.List(bucket).Prefix(datePrefix).Delimiter("/").MaxResults(1000).Context(ctx).Do()
-		if err != nil {
-			log.Printf("Warning: GCS list error for %s: %v", datePrefix, err)
-			continue
-		}
-
-		for _, p := range resp.Prefixes {
-			sub := strings.TrimSuffix(strings.TrimSuffix(p, "/"), "")
-			if idx := strings.LastIndex(sub, "/"); idx >= 0 {
-				sub = sub[idx+1:]
-			}
-			allRunSubfolders = append(allRunSubfolders, sub)
-		}
-
-		if len(resp.Prefixes) == 0 && len(resp.Items) == 0 {
-			flatPrefixFallback = datePrefix
-		}
-	}
+	filter := fileBandFilter(band)
 
 	timestampBands := make(map[string]map[string]bool) // timestamp → set of file bands
 	var latestSub string
 
-	// Step 2: pick the latest run and list its files
-	if len(allRunSubfolders) > 0 {
-		sort.Sort(sort.Reverse(sort.StringSlice(allRunSubfolders)))
-		latestSub = allRunSubfolders[0]
-		log.Printf("/available: using latest run '%s'", latestSub)
-
-		// Evict stale cache entries
-		tileCache.InvalidateRun(latestSub)
-
-		// Find which date folder this run is under
-		runDate := extractRunDate(latestSub)
-		runPrefix := fmt.Sprintf("forecasts/%s/%s/", runDate, latestSub)
-
-		resp, err := svc.Objects.List(bucket).Prefix(runPrefix).MaxResults(1000).Context(ctx).Do()
-		if err != nil {
-			return nil, fmt.Errorf("error listing run files: %v", err)
-		}
-
-		for _, obj := range resp.Items {
-			m := forecastFileRe.FindStringSubmatch(obj.Name)
-			if m == nil {
-				continue
-			}
-			ts, foundBand := m[1], m[2]
+	// Fast path: read RegionalFlash's atomic forecasts/latest.json manifest
+	// (single GCS GET, guaranteed complete run even if older than `days`).
+	if runID, mfBands, ok := readLatestManifest(ctx, svc, bucket); ok {
+		latestSub = runID
+		timestampBands = mfBands
+		for ts := range timestampBands {
 			tsToH5Subfolder.Store(ts, latestSub)
-			if timestampBands[ts] == nil {
-				timestampBands[ts] = make(map[string]bool)
-			}
-			timestampBands[ts][foundBand] = true
 		}
-	} else if flatPrefixFallback != "" {
-		resp, err := svc.Objects.List(bucket).Prefix(flatPrefixFallback).MaxResults(1000).Context(ctx).Do()
-		if err != nil {
-			return nil, fmt.Errorf("error listing flat files: %v", err)
-		}
+		tileCache.InvalidateRun(latestSub)
+		log.Printf("/available: using latest.json run '%s'", latestSub)
+	} else {
+		// Fallback: scan dashed forecasts/YYYY-MM-DD/ folders across `days`
+		var allRunSubfolders []string
+		var flatPrefixFallback string
 
-		for _, obj := range resp.Items {
-			m := forecastFileReFlat.FindStringSubmatch(obj.Name)
-			if m == nil {
+		for i := -1; i < days; i++ {
+			d := now.AddDate(0, 0, -i)
+			dateFolder := d.Format("2006-01-02")
+			datePrefix := fmt.Sprintf("forecasts/%s/", dateFolder)
+
+			resp, err := svc.Objects.List(bucket).Prefix(datePrefix).Delimiter("/").MaxResults(1000).Context(ctx).Do()
+			if err != nil {
+				log.Printf("Warning: GCS list error for %s: %v", datePrefix, err)
 				continue
 			}
-			ts, foundBand := m[1], m[2]
-			if timestampBands[ts] == nil {
-				timestampBands[ts] = make(map[string]bool)
+
+			for _, p := range resp.Prefixes {
+				sub := strings.TrimSuffix(p, "/")
+				if idx := strings.LastIndex(sub, "/"); idx >= 0 {
+					sub = sub[idx+1:]
+				}
+				if runFolderRe.MatchString(sub) {
+					allRunSubfolders = append(allRunSubfolders, sub)
+				}
 			}
-			timestampBands[ts][foundBand] = true
+
+			if len(resp.Prefixes) == 0 && len(resp.Items) > 0 && flatPrefixFallback == "" {
+				flatPrefixFallback = datePrefix
+			}
+		}
+
+		if len(allRunSubfolders) > 0 {
+			sort.Sort(sort.Reverse(sort.StringSlice(allRunSubfolders)))
+			latestSub = allRunSubfolders[0]
+			log.Printf("/available: using latest scanned run '%s'", latestSub)
+
+			tileCache.InvalidateRun(latestSub)
+
+			runDate := extractRunDate(latestSub)
+			runPrefix := fmt.Sprintf("forecasts/%s/%s/", runDate, latestSub)
+
+			resp, err := svc.Objects.List(bucket).Prefix(runPrefix).MaxResults(1000).Context(ctx).Do()
+			if err != nil {
+				return nil, fmt.Errorf("error listing run files: %v", err)
+			}
+
+			for _, obj := range resp.Items {
+				m := forecastFileRe.FindStringSubmatch(obj.Name)
+				if m == nil {
+					continue
+				}
+				ts, foundBand := m[1], m[2]
+				tsToH5Subfolder.Store(ts, latestSub)
+				if timestampBands[ts] == nil {
+					timestampBands[ts] = make(map[string]bool)
+				}
+				timestampBands[ts][foundBand] = true
+			}
+		} else if flatPrefixFallback != "" {
+			resp, err := svc.Objects.List(bucket).Prefix(flatPrefixFallback).MaxResults(1000).Context(ctx).Do()
+			if err != nil {
+				return nil, fmt.Errorf("error listing flat files: %v", err)
+			}
+
+			for _, obj := range resp.Items {
+				m := forecastFileReFlat.FindStringSubmatch(obj.Name)
+				if m == nil {
+					continue
+				}
+				ts, foundBand := m[1], m[2]
+				if timestampBands[ts] == nil {
+					timestampBands[ts] = make(map[string]bool)
+				}
+				timestampBands[ts][foundBand] = true
+			}
 		}
 	}
 
-	// Convert to sorted list
+	// Convert to sorted list (applying optional band filter for staggered obs/CERRA steps)
 	var timestamps []string
-	for ts := range timestampBands {
+	for ts, fbSet := range timestampBands {
+		if filter != "any" && !fbSet[filter] {
+			continue
+		}
 		timestamps = append(timestamps, ts)
 	}
 	sort.Strings(timestamps)
@@ -401,11 +466,11 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 		var tiffURL string
 		if latestSub != "" {
 			runDate := extractRunDate(latestSub)
-			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/%s/forecast_%s_{band}.tif",
+			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/%s/forecast_%s_{band}.tiff",
 				bucket, runDate, latestSub, ts)
 		} else {
-			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/forecast_%s_{band}.tif",
-				bucket, ts[:8], ts)
+			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/forecast_%s_{band}.tiff",
+				bucket, dashedDateFromTimestamp(ts), ts)
 		}
 
 		result = append(result, TimestampInfo{
@@ -455,8 +520,8 @@ func handleHistoryDates(ctx context.Context, days int) (*HistoryDatesResponse, e
 
 	for i := -1; i < days; i++ {
 		d := now.AddDate(0, 0, -i)
-		// Compact date folder: forecasts/YYYYMMDD/
-		dateFolder := d.Format("20060102")
+		// Dashed date folder: forecasts/YYYY-MM-DD/
+		dateFolder := d.Format("2006-01-02")
 		datePrefix := fmt.Sprintf("forecasts/%s/", dateFolder)
 
 		resp, err := svc.Objects.List(bucket).Prefix(datePrefix).Delimiter("/").MaxResults(1).Context(ctx).Do()
@@ -482,7 +547,7 @@ func handleHistoryDates(ctx context.Context, days int) (*HistoryDatesResponse, e
 }
 
 // listRunTimestamps lists the (deduplicated) forecast timesteps of one run
-// folder (run_time = "YYYYMMDD_HHMM"). Used by /point when the client pins a
+// folder (run_time = "YYYY-MM-DD_HH-MM"). Used by /point when the client pins a
 // specific run. Returns an error only when the bucket listing fails; a run
 // with no matching files yields an empty slice.
 func listRunTimestamps(ctx context.Context, runTime string) ([]TimestampInfo, error) {
@@ -546,11 +611,13 @@ func handleHistoryDateRuns(ctx context.Context, date, band string) (*HistoryDate
 		return nil, fmt.Errorf("invalid date")
 	}
 
-	// Scan requested date + 2 previous days.
-	// NOTE: the bucket uses compact date folders (forecasts/YYYYMMDD/).
+	// Compact YYYYMMDD for comparing against ts[:8] inside forecast_{ts}_{band}.tiff
+	reqDateCompact := reqDt.Format("20060102")
+
+	// Scan requested date + 2 previous days (dashed forecasts/YYYY-MM-DD/).
 	var scanDates []string
 	for offset := 0; offset < 3; offset++ {
-		scanDates = append(scanDates, reqDt.AddDate(0, 0, -offset).Format("20060102"))
+		scanDates = append(scanDates, reqDt.AddDate(0, 0, -offset).Format("2006-01-02"))
 	}
 
 	filter := fileBandFilter(band)
@@ -568,7 +635,7 @@ func handleHistoryDateRuns(ctx context.Context, date, band string) (*HistoryDate
 
 		if len(resp.Prefixes) == 0 {
 			// Flat layout
-			runTimestamps, allBands := scanRunTimestamps(ctx, svc, bucket, datePrefix, scanDate, filter, "", scanDate)
+			runTimestamps, allBands := scanRunTimestamps(ctx, svc, bucket, datePrefix, reqDateCompact, filter, "", scanDate)
 			if len(runTimestamps) > 0 {
 				runs = append(runs, HistoryRun{
 					RunTime:        "",
@@ -579,20 +646,22 @@ func handleHistoryDateRuns(ctx context.Context, date, band string) (*HistoryDate
 				})
 			}
 		} else {
-			// New layout: each prefix is a run
-			subs := make([]string, len(resp.Prefixes))
-			for i, p := range resp.Prefixes {
+			// Nested run-folder layout: each matching prefix is a run (YYYY-MM-DD_HH-MM)
+			subs := make([]string, 0, len(resp.Prefixes))
+			for _, p := range resp.Prefixes {
 				sub := strings.TrimSuffix(p, "/")
 				if idx := strings.LastIndex(sub, "/"); idx >= 0 {
 					sub = sub[idx+1:]
 				}
-				subs[i] = sub
+				if runFolderRe.MatchString(sub) {
+					subs = append(subs, sub)
+				}
 			}
 			sort.Strings(subs)
 
 			for _, sub := range subs {
 				runPrefix := fmt.Sprintf("forecasts/%s/%s/", scanDate, sub)
-				runTimestamps, allBands := scanRunTimestamps(ctx, svc, bucket, runPrefix, scanDate, filter, sub, scanDate)
+				runTimestamps, allBands := scanRunTimestamps(ctx, svc, bucket, runPrefix, reqDateCompact, filter, sub, scanDate)
 				if len(runTimestamps) > 0 {
 					runs = append(runs, HistoryRun{
 						RunTime:        sub,
@@ -620,7 +689,7 @@ func handleHistoryDateRuns(ctx context.Context, date, band string) (*HistoryDate
 }
 
 // scanRunTimestamps lists files under a prefix and extracts timestamps for the
-// requested date. `filter` is a file band suffix ("sat") or "any".
+// requested date. `filter` is a file band suffix ("radar", "t2m", …) or "any".
 // `reqDate` is a compact date (YYYYMMDD).
 func scanRunTimestamps(ctx context.Context, svc *storagev1.Service, bucket, prefix, reqDate, filter, runTime, scanDate string) ([]HistoryRunTimestamp, []string) {
 	resp, err := svc.Objects.List(bucket).Prefix(prefix).MaxResults(1000).Context(ctx).Do()
@@ -667,11 +736,14 @@ func scanRunTimestamps(ctx context.Context, svc *storagev1.Service, bucket, pref
 			allBandsSet[b] = true
 		}
 
-		tiffURL := fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/%s/forecast_%s_{band}.tif",
-			bucket, scanDate, runTime, ts)
-
+		var tiffURL string
 		if runTime != "" {
+			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/%s/forecast_%s_{band}.tiff",
+				bucket, scanDate, runTime, ts)
 			tsToH5Subfolder.Store(ts, runTime)
+		} else {
+			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/forecast_%s_{band}.tiff",
+				bucket, scanDate, ts)
 		}
 
 		result = append(result, HistoryRunTimestamp{

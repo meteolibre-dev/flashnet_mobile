@@ -1,7 +1,7 @@
 package main
 
 // ============================================================================
-// config.go — Band configuration and server constants (global model)
+// config.go — Band configuration and server constants (RegionalFlash model)
 // ============================================================================
 
 import (
@@ -14,185 +14,135 @@ import (
 
 // BandConfig describes how to render a single forecast band/channel.
 //
-// The global model stores multiple raster bands inside a single file
-// (forecast_{ts}_sat.tif holds IR in raster band 1 and VIS in raster band 2),
-// so each logical band maps to a file band suffix + a 1-based raster index.
+// RegionalFlash writes one single-band float32 COG per variable per forecast
+// step:
+//   - forecast_{obs_YYYYMMDDHHMM}_radar.tiff       (dBZ, 0..75)
+//   - forecast_{obs_YYYYMMDDHHMM}_sat_ir11.tiff    (IR 11.2µm brightness temp, °C)
+//   - forecast_{cerra_YYYYMMDDHHMM}_t2m.tiff       (2m temperature, °C)
+//   - forecast_{cerra_YYYYMMDDHHMM}_wind_speed.tiff (10m wind speed, m/s)
 type BandConfig struct {
 	Name     string  `json:"name"`
 	Min      float64 `json:"min"`
 	Max      float64 `json:"max"`
-	Colormap string  `json:"colormap"` // "viridis", "plasma", "greyscale", "ir_enhanced"
+	Colormap string  `json:"colormap"` // "radar_rain", "ir_enhanced", "temperature", "plasma", "viridis", "greyscale"
 	Invert   bool    `json:"invert"`
 	DType    string  `json:"dtype"`
 
-	FileBand  string `json:"-"` // filename suffix, e.g. "sat" → forecast_{ts}_sat.tif
-	BandIndex int    `json:"-"` // 1-based raster band within the file
+	FileBand  string `json:"-"` // filename suffix, e.g. "radar" → forecast_{ts}_radar.tiff
+	BandIndex int    `json:"-"` // 1-based raster band within the file (1 for single-band RegionalFlash COGs)
 
-	// SplitValue: for two-segment colormaps (ir_enhanced): the data value
-	// where the warm greys segment ends and the cold spectral segment begins.
+	// SplitValue: for two-segment colormaps (ir_enhanced): the data value in
+	// physical units separating the warm greys segment and the cold spectral
+	// segment (e.g. -20°C for brightness temperature).
 	SplitValue float64 `json:"-"`
+
+	// TransparentBelowMin: when true, values clamped to Min (normalized == 0)
+	// render fully transparent instead of the first LUT entry. Enabled for
+	// radar (dry echoes < 5 dBZ stay transparent) and disabled for continuous
+	// fields (sat_ir11, t2m, wind_speed) so extreme cold tops, sub-zero
+	// temperatures, or calm winds never punch transparent holes in the map.
+	TransparentBelowMin bool `json:"transparent_below_min,omitempty"`
 
 	// NodataColor: hex color ("#RRGGBB" or "#RRGGBBAA") rendered for
 	// no-data pixels (NaN / nodata) instead of transparency. Used by
-	// radar_dbz: grey outside the OPERA+MRMS coverage union. Empty =
-	// transparent (default, all other bands). Override: BAND_<NAME>_NODATA_COLOR.
+	// radar: grey outside the OPERA radar coverage mask. Empty = transparent
+	// (default, all other bands). Override: BAND_<NAME>_NODATA_COLOR.
 	NodataColor string `json:"nodata_color,omitempty"`
 	nodataRGBA  *[4]byte
 
 	colormap *[256][4]byte // pre-computed 256-entry RGBA LUT
 }
 
-// Region bounds for point queries — the global model covers the whole world.
+// Region bounds for point queries — RegionalFlash pan-European 0.05° EPSG:4326 grid.
 var Region = struct {
 	West, North, East, South float64
 }{
-	West:  -180.0,
-	North: 90.0,
-	East:  180.0,
-	South: -90.0,
+	West:  -25.0,
+	North: 72.0,
+	East:  48.0,
+	South: 28.0,
 }
 
-// Default bounds for the globe [west, south, east, north]
-var defaultBounds = [4]float64{-180.0, -90.0, 180.0, 90.0}
+// Default bounds for RegionalFlash Europe [west, south, east, north]
+var defaultBounds = [4]float64{-25.0, 28.0, 48.0, 72.0}
 
-// BANDS maps logical band name → config.
+// BANDS maps canonical logical band name → config.
 //
-// Satellite channels come from the forecast_{ts}_sat.tif COG:
-// raster band 1 = IR (sat_ch0), raster band 2 = VIS (sat_ch1). v2 6-channel
-// model configs additionally write raster band 3 = radar_dbz (the radar
-// reflectivity forecast, see below).
-//
-// The GMGSI channels are stored on a dimensionless 0–255 source imagery
-// scale (digital counts / scaled radiance, per NOAA GMGSI docs; the dataset
-// stats agree — lwir mean is 123 ± 43, not Kelvin-like). For LWIR the counts
-// follow the display convention: low value = warm surface, high value =
-// cold/bright cloud top (verified empirically on forecast data: Sahara ≈ 20,
-// Congo ITCZ tops ≈ 220). sat_ch1 (VIS) is reflectance-like: high value =
-// bright cloud. Rendering accordingly:
-//   - sat_ch0: 10 … 230 counts over the enhanced-IR palette, mapped in two
-//     segments like trollimage's `spectral + greys` example: values ≤ Split
-//     (default 150 — light cloud / surface) render on the greyscale ramp,
-//     values > Split (cold cloud tops) on the spectral ramp (black/red at the
-//     coldest). Values < 10 are polar-night/sensor fill → rendered
-//     transparent by the min-clamp.
-//   - sat_ch1: −35 … 250 reflectance counts, greyscale with bright clouds
-//     rendered white (Invert flips the white→black base LUT).
-//
-// METAR channels come from the forecast_{ts}_metar.tif COG (7 raster bands,
-// channel order mirrors METAR_FEATURES in the dataset generator):
-//   1=tmpc(°C), 2=dwpc(°C), 3=mslp(hPa), 4=cloud_cover(0..1),
-//   5=p01m(dBZ), 6=wind_u(m/s), 7=wind_v(m/s)
-// Values outside real METAR ranges (e.g. the -10000 NaN sentinel) are simply
-// clamped by the renderers; /point returns them raw.
+// All four RegionalFlash variables are stored as single-band float32 COGs
+// (nodata = NaN) reprojected from CERRA LCC (5.5 km) to EPSG:4326 (0.05°,
+// 1460×880 px). Note the explicit valid-time staggering:
+//   - radar & sat_ir11 are valid at t0 + 3k + 2h (OPERA / SatWeave obs times)
+//   - t2m & wind_speed are valid at t0 + 3k      (CERRA synoptic times)
 var BANDS = map[string]*BandConfig{
-	"sat_ch0": {
-		Name:      "Satellite Channel 0 (IR)",
-		Min:       10,
-		Max:       230,
-		Colormap:  "ir_enhanced",
-		Invert:    false, // LUT is built in data orientation (see palette.go)
-		DType:     "float32",
-		FileBand:  "sat",
-		BandIndex: 1,
-		SplitValue: 150, // greys ≤ 150 counts ≤ spectral (cold tops)
+	"radar": {
+		Name:                "Radar Reflectivity Forecast (dBZ)",
+		Min:                 5,
+		Max:                 65,
+		Colormap:            "radar_rain",
+		Invert:              false,
+		DType:               "float32",
+		FileBand:            "radar",
+		BandIndex:           1,
+		TransparentBelowMin: true,
+		NodataColor:         "#9e9e9e", // grey outside OPERA coverage
 	},
-	"sat_ch1": {
-		Name:      "Satellite Channel 1 (VIS)",
-		Min:       -35,
-		Max:       250,
-		Colormap:  "greyscale",
-		Invert:    true, // high reflectance (bright clouds) → white
-		DType:     "float32",
-		FileBand:  "sat",
-		BandIndex: 2,
+	"sat_ir11": {
+		Name:                "Satellite IR 11.2µm (°C)",
+		Min:                 -75,
+		Max:                 35,
+		Colormap:            "ir_enhanced",
+		Invert:              true, // brightness temperature (°C): low/negative = cold cloud tops
+		DType:               "float32",
+		FileBand:            "sat_ir11",
+		BandIndex:           1,
+		SplitValue:          -20, // cold spectral ≤ -20°C < warm greyscale
+		TransparentBelowMin: false,
 	},
-	// Radar reflectivity forecast (OPERA + MRMS composite, dBZ): raster
-	// band 3 of the sat COG, written by the backend only on v2 6-channel
-	// model configs (use_radar). NaN outside the OPERA+MRMS coverage union
-	// (Europe + US); values are clamped to [-5, 65] dBZ. Dry echoes (< Min)
-	// render transparent; old v1 COGs (2 sat bands) serve fully transparent
-	// tiles / null values for this band instead of failing.
-	"radar_dbz": {
-		Name:       "Radar Reflectivity Forecast (dBZ)",
-		Min:        5,
-		Max:        65,
-		Colormap:   "radar_rain",
-		Invert:     false,
-		DType:      "float32",
-		FileBand:   "sat",
-		BandIndex:  3,
-		NodataColor: "#9e9e9e", // grey outside the OPERA+MRMS coverage union
+	"t2m": {
+		Name:                "2m Temperature (°C)",
+		Min:                 -20,
+		Max:                 40,
+		Colormap:            "temperature",
+		Invert:              false,
+		DType:               "float32",
+		FileBand:            "t2m",
+		BandIndex:           1,
+		TransparentBelowMin: false,
 	},
-	"metar_tmpc": {
-		Name:      "METAR Temperature (°C)",
-		Min:       -50,
-		Max:       50,
-		Colormap:  "viridis",
-		Invert:    false,
-		DType:     "float32",
-		FileBand:  "metar",
-		BandIndex: 1,
+	"wind_speed": {
+		Name:                "10m Wind Speed (m/s)",
+		Min:                 0,
+		Max:                 30,
+		Colormap:            "plasma",
+		Invert:              false,
+		DType:               "float32",
+		FileBand:            "wind_speed",
+		BandIndex:           1,
+		TransparentBelowMin: false,
 	},
-	"metar_dwpc": {
-		Name:      "METAR Dew Point (°C)",
-		Min:       -50,
-		Max:       50,
-		Colormap:  "viridis",
-		Invert:    false,
-		DType:     "float32",
-		FileBand:  "metar",
-		BandIndex: 2,
-	},
-	"metar_mslp": {
-		Name:      "METAR Mean Sea Level Pressure (hPa)",
-		Min:       950,
-		Max:       1050,
-		Colormap:  "viridis",
-		Invert:    false,
-		DType:     "float32",
-		FileBand:  "metar",
-		BandIndex: 3,
-	},
-	"metar_cloud_cover": {
-		Name:      "METAR Cloud Cover (0-1)",
-		Min:       0,
-		Max:       1,
-		Colormap:  "viridis",
-		Invert:    false,
-		DType:     "float32",
-		FileBand:  "metar",
-		BandIndex: 4,
-	},
-	"metar_p01m": {
-		Name:      "METAR Precipitation (dBZ)",
-		Min:       -5,
-		Max:       70,
-		Colormap:  "plasma",
-		Invert:    false,
-		DType:     "float32",
-		FileBand:  "metar",
-		BandIndex: 5,
-	},
-	"metar_wind_u": {
-		Name:      "METAR Wind U Component (m/s)",
-		Min:       -40,
-		Max:       40,
-		Colormap:  "viridis",
-		Invert:    false,
-		DType:     "float32",
-		FileBand:  "metar",
-		BandIndex: 6,
-	},
-	"metar_wind_v": {
-		Name:      "METAR Wind V Component (m/s)",
-		Min:       -40,
-		Max:       40,
-		Colormap:  "viridis",
-		Invert:    false,
-		DType:     "float32",
-		FileBand:  "metar",
-		BandIndex: 7,
-	},
+}
+
+// bandAliases maps legacy global-model band identifiers to their canonical
+// RegionalFlash band names so existing clients keep working during migration
+// without polluting /bands or /available with duplicate entries.
+var bandAliases = map[string]string{
+	"radar_dbz":  "radar",
+	"sat_ch0":    "sat_ir11",
+	"metar_tmpc": "t2m",
+}
+
+// resolveBand resolves either a canonical band name or a legacy alias to its
+// canonical name and BandConfig.
+func resolveBand(band string) (string, *BandConfig, bool) {
+	if cfg, ok := BANDS[band]; ok {
+		return band, cfg, true
+	}
+	if target, ok := bandAliases[band]; ok {
+		if cfg, exists := BANDS[target]; exists {
+			return target, cfg, true
+		}
+	}
+	return "", nil, false
 }
 
 // fileBandToLogical maps a filename band suffix ("sat") to the logical bands
@@ -276,7 +226,7 @@ func atoiOr(s string, fallback int) int {
 }
 
 // extractRunDate extracts the date portion from a run_time string.
-// run_time format: "YYYYMMDD_HHMM" → "YYYYMMDD"
+// run_time format: "YYYY-MM-DD_HH-MM" → "YYYY-MM-DD" (also works for compact "YYYYMMDD_HHMM").
 func extractRunDate(runTime string) string {
 	for i, c := range runTime {
 		if c == '_' {
@@ -295,9 +245,9 @@ func bandNames() []string {
 	return names
 }
 
-// getBandConfig returns the config for a logical band, or an error.
+// getBandConfig returns the config for a logical band (or legacy alias), or an error.
 func getBandConfig(band string) (*BandConfig, error) {
-	cfg, ok := BANDS[band]
+	_, cfg, ok := resolveBand(band)
 	if !ok {
 		return nil, fmt.Errorf("invalid band: %s", band)
 	}

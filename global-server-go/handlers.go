@@ -116,8 +116,8 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 	setNoStore(w)
 	writeJSON(w, 200, map[string]interface{}{
 		"name":        "Global Weather Server Go",
-		"version":     "1.0.0",
-		"description": "COG-based tile server for the global weather model (0.1°/1h)",
+		"version":     "2.0.0",
+		"description": "COG-based tile server for the RegionalFlash European weather model (0.05°/3h)",
 		"bands":       bandNames(),
 		"data_source": BucketBaseURL,
 		"endpoints": []string{
@@ -149,6 +149,9 @@ func handleBands(w http.ResponseWriter, r *http.Request) {
 			"dtype":      cfg.DType,
 			"file_band":  cfg.FileBand,
 			"band_index": cfg.BandIndex,
+		}
+		if cfg.TransparentBelowMin {
+			entry["transparent_below_min"] = true
 		}
 		if cfg.NodataColor != "" {
 			entry["nodata_color"] = cfg.NodataColor
@@ -287,13 +290,13 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg, ok := BANDS[band]
+	canonicalBand, cfg, ok := resolveBand(band)
 	if !ok {
 		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
 		return
 	}
 
-	cacheKey := CacheKey{Z: z, X: x, Y: y, Band: band, Time: timeStr, RunTime: runTime}
+	cacheKey := CacheKey{Z: z, X: x, Y: y, Band: canonicalBand, Time: timeStr, RunTime: runTime}
 
 	// Check LRU cache
 	if cached, ok := tileCache.Get(cacheKey); ok {
@@ -305,7 +308,7 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate tile
-	url := getCOGUrl(timeStr, band, runTime)
+	url := getCOGUrl(timeStr, canonicalBand, runTime)
 
 	// Retry logic for transient GCS/network errors
 	var rgba *[256 * 256 * 4]byte
@@ -315,7 +318,7 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 		data, nodata, err := readTile(url, cfg.BandIndex, z, x, y, 256)
 		if err != nil {
 			if attempt < maxRetries-1 {
-				log.Printf("Retry %d for tile %d/%d/%d band=%s: %v", attempt+1, z, x, y, band, err)
+				log.Printf("Retry %d for tile %d/%d/%d band=%s: %v", attempt+1, z, x, y, canonicalBand, err)
 				time.Sleep(time.Duration(500*(attempt+1)) * time.Millisecond)
 				continue
 			}
@@ -329,7 +332,7 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		rgba = generateTileRGBA(data, band, nodata, 256)
+		rgba = generateTileRGBA(data, canonicalBand, nodata, 256)
 		break
 	}
 
@@ -366,13 +369,13 @@ func handleTileJSON(w http.ResponseWriter, r *http.Request) {
 	timeStr := queryString(r, "time", "")
 	runTime := queryString(r, "run_time", "")
 
-	cfg, ok := BANDS[band]
+	canonicalBand, cfg, ok := resolveBand(band)
 	if !ok {
 		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
 		return
 	}
 
-	url := getCOGUrl(timeStr, band, runTime)
+	url := getCOGUrl(timeStr, canonicalBand, runTime)
 	info, err := getCOGInfo(url, cfg.BandIndex)
 	if err != nil {
 		writeError(w, 500, err.Error())
@@ -384,16 +387,21 @@ func handleTileJSON(w http.ResponseWriter, r *http.Request) {
 		bounds = defaultBounds
 	}
 
+	tileURL := fmt.Sprintf("/tiles/{z}/{x}/{y}.png?band=%s&time=%s", canonicalBand, timeStr)
+	if runTime != "" {
+		tileURL += "&run_time=" + runTime
+	}
+
 	writeJSON(w, 200, map[string]interface{}{
 		"tilejson": "2.1.0",
 		"name":     fmt.Sprintf("%s - %s", cfg.Name, timeStr),
-		"version":  "1.0.0",
+		"version":  "2.0.0",
 		"scheme":   "xyz",
-		"tiles":    []string{fmt.Sprintf("/tiles/{z}/{x}/{y}.png?band=%s&time=%s", band, timeStr)},
+		"tiles":    []string{tileURL},
 		"bounds":   []float64{bounds[0], bounds[1], bounds[2], bounds[3]},
-		"center":   []float64{(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2, 2},
+		"center":   []float64{(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2, 4},
 		"minzoom":  0,
-		"maxzoom":  8,
+		"maxzoom":  10,
 	})
 }
 
@@ -407,13 +415,13 @@ func handleBounds(w http.ResponseWriter, r *http.Request) {
 	timeStr := queryString(r, "time", "")
 	runTime := queryString(r, "run_time", "")
 
-	cfg, ok := BANDS[band]
+	canonicalBand, cfg, ok := resolveBand(band)
 	if !ok {
 		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
 		return
 	}
 
-	url := getCOGUrl(timeStr, band, runTime)
+	url := getCOGUrl(timeStr, canonicalBand, runTime)
 	info, err := getCOGInfo(url, cfg.BandIndex)
 	if err != nil {
 		writeJSON(w, 200, map[string]interface{}{
@@ -453,13 +461,13 @@ func handleInfo(w http.ResponseWriter, r *http.Request) {
 	timeStr := queryString(r, "time", "")
 	runTime := queryString(r, "run_time", "")
 
-	cfg, ok := BANDS[band]
+	canonicalBand, cfg, ok := resolveBand(band)
 	if !ok {
 		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
 		return
 	}
 
-	url := getCOGUrl(timeStr, band, runTime)
+	url := getCOGUrl(timeStr, canonicalBand, runTime)
 	info, err := getCOGInfo(url, cfg.BandIndex)
 	if err != nil {
 		writeError(w, 500, err.Error())
@@ -499,13 +507,12 @@ func handleInfo(w http.ResponseWriter, r *http.Request) {
 // /point — time series at a coordinate
 //
 // Query params:
-//   lat, lon          required (within the global region)
+//   lat, lon          required (within the RegionalFlash Europe region)
 //   band              logical band, or comma-separated list
-//                     (e.g. band=metar_tmpc,metar_dwpc). Bands sharing a
-//                     file band (sat / metar) are read in one COG pass.
+//                     (e.g. band=t2m,wind_speed).
 //   steps             number of trailing timesteps to return (default 18),
 //                     or "all" for the entire run
-//   run_time          optional "YYYYMMDD_HHMM" to pin a specific run
+//   run_time          optional "YYYY-MM-DD_HH-MM" to pin a specific run
 //                     (default: latest run)
 //
 // Response timesteps carry `values` (map band→value, null where
@@ -517,45 +524,51 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 	setNoStore(w)
 	lat := queryFloat(r, "lat", 0)
 	lon := queryFloat(r, "lon", 0)
-	bandParam := queryString(r, "band", "sat_ch0")
+	bandParam := queryString(r, "band", "t2m")
 	stepsParam := queryString(r, "steps", "18")
 	runTime := queryString(r, "run_time", "")
 
-	// Validate coordinates (global coverage)
+	// Validate coordinates (RegionalFlash Europe coverage)
 	if lat < Region.South || lat > Region.North || lon < Region.West || lon > Region.East {
 		writeError(w, 400, fmt.Sprintf("Coordinates out of bounds. Region: W=%v S=%v E=%v N=%v",
 			Region.West, Region.South, Region.East, Region.North))
 		return
 	}
 
-	// Parse the band list
+	// Parse the band list (supports canonical names and legacy aliases)
 	var bandCfgs []*BandConfig
-	var bandNames []string
-	for _, name := range strings.Split(bandParam, ",") {
-		cfg, ok := BANDS[name]
+	var requestedNames []string
+	var canonicalNames []string
+	requestedCanonicalSet := make(map[string]bool)
+	for _, rawName := range strings.Split(bandParam, ",") {
+		name := strings.TrimSpace(rawName)
+		canonical, cfg, ok := resolveBand(name)
 		if !ok {
 			writeError(w, 400, fmt.Sprintf("Invalid band: %s", name))
 			return
 		}
 		bandCfgs = append(bandCfgs, cfg)
-		bandNames = append(bandNames, name)
+		requestedNames = append(requestedNames, name)
+		canonicalNames = append(canonicalNames, canonical)
+		requestedCanonicalSet[canonical] = true
 	}
 	singleBand := len(bandCfgs) == 1
 
-	// Group requested bands by file band (sat / metar) so each COG is opened once
+	// Group requested bands by file band so each COG is opened once per step
 	type bandGroup struct {
 		fileBand  string
-		logical   []string
+		canonical string
+		requested []string
 		indices   []int
 	}
 	groups := make(map[string]*bandGroup)
 	for i, cfg := range bandCfgs {
 		g, ok := groups[cfg.FileBand]
 		if !ok {
-			g = &bandGroup{fileBand: cfg.FileBand}
+			g = &bandGroup{fileBand: cfg.FileBand, canonical: canonicalNames[i]}
 			groups[cfg.FileBand] = g
 		}
-		g.logical = append(g.logical, bandNames[i])
+		g.requested = append(g.requested, requestedNames[i])
 		g.indices = append(g.indices, cfg.BandIndex)
 	}
 
@@ -577,6 +590,23 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 		tsList = available.Timestamps
 	}
 
+	// Filter out timesteps that have none of the requested bands (important
+	// because RegionalFlash staggers obs valid times vs CERRA valid times).
+	filtered := make([]TimestampInfo, 0, len(tsList))
+	for _, tsInfo := range tsList {
+		if len(tsInfo.AvailableBands) == 0 {
+			filtered = append(filtered, tsInfo)
+			continue
+		}
+		for _, avail := range tsInfo.AvailableBands {
+			if requestedCanonicalSet[avail] {
+				filtered = append(filtered, tsInfo)
+				break
+			}
+		}
+	}
+	tsList = filtered
+
 	// Apply the trailing-steps window
 	if stepsParam != "all" {
 		n := queryInt(r, "steps", 18)
@@ -588,7 +618,6 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 
 	// Read timesteps in parallel (each timestep is a distinct COG — safe for
 	// concurrent per-dataset IO; opens are serialized inside the cgo layer).
-	// A full ~27-step run drops from ~9s to ~2s with 8 workers.
 	results := make([]map[string]interface{}, len(tsList))
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
@@ -606,18 +635,26 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 				"datetime":  tsInfo.Datetime,
 			}
 
-			allValues := make(map[string]*float64, len(bandNames))
-			for _, name := range bandNames {
+			availSet := make(map[string]bool, len(tsInfo.AvailableBands))
+			for _, b := range tsInfo.AvailableBands {
+				availSet[b] = true
+			}
+
+			allValues := make(map[string]*float64, len(requestedNames))
+			for _, name := range requestedNames {
 				allValues[name] = nil
 			}
 
 			for _, g := range groups {
-				url := getCOGUrl(ts, g.logical[0], tsInfo.RunTime)
+				if len(availSet) > 0 && !availSet[g.canonical] {
+					continue // band not written at this staggered timestamp
+				}
+				url := getCOGUrl(ts, g.canonical, tsInfo.RunTime)
 				vals, err := readPointMulti(url, g.indices, lat, lon)
 				if err != nil {
 					continue // leave values as null for this group
 				}
-				for i, name := range g.logical {
+				for i, name := range g.requested {
 					if !math.IsNaN(vals[i]) {
 						v := vals[i]
 						allValues[name] = &v
@@ -627,7 +664,7 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 
 			entry["values"] = allValues
 			if singleBand {
-				entry["value"] = allValues[bandNames[0]]
+				entry["value"] = allValues[requestedNames[0]]
 			}
 			results[idx] = entry
 		}(idx, tsInfo)
@@ -658,7 +695,7 @@ func handlePreview(w http.ResponseWriter, r *http.Request) {
 	width := clampInt(queryInt(r, "width", 1024), 256, 4096)
 	height := clampInt(queryInt(r, "height", 1024), 256, 4096)
 
-	cfg, ok := BANDS[band]
+	canonicalBand, cfg, ok := resolveBand(band)
 	if !ok {
 		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
 		return
@@ -672,19 +709,19 @@ func handlePreview(w http.ResponseWriter, r *http.Request) {
 		height = 2048
 	}
 
-	if !verifyCogFileReady(timeStr, band, runTime) {
+	if !verifyCogFileReady(timeStr, canonicalBand, runTime) {
 		writeError(w, 404, "File not ready or still uploading")
 		return
 	}
 
-	url := getCOGUrl(timeStr, band, runTime)
+	url := getCOGUrl(timeStr, canonicalBand, runTime)
 	data, imgW, imgH, nodata, err := readPreview(url, cfg.BandIndex, width, height)
 	if err != nil {
 		writeError(w, 500, fmt.Sprintf("Error generating preview: %s", err))
 		return
 	}
 
-	rgba := generatePreviewRGBA(data, band, nodata, imgW, imgH)
+	rgba := generatePreviewRGBA(data, canonicalBand, nodata, imgW, imgH)
 	if rgba == nil {
 		writeError(w, 500, "Failed to render preview")
 		return
@@ -703,7 +740,7 @@ func handlePreview(w http.ResponseWriter, r *http.Request) {
 
 // generatePreviewRGBA is like generateTileRGBA but for arbitrary dimensions.
 func generatePreviewRGBA(data []float32, band string, nodata *float64, width, height int) []byte {
-	cfg, ok := BANDS[band]
+	_, cfg, ok := resolveBand(band)
 	if !ok {
 		return nil
 	}
@@ -722,43 +759,7 @@ func generatePreviewRGBA(data []float32, band string, nodata *float64, width, he
 		}
 	}
 
-	range_ := cfg.Max - cfg.Min
-	if range_ == 0 {
-		range_ = 1
-	}
-
-	lut := cfg.colormap
-
-	for i, v := range data {
-		off := i * 4
-		if nodataMask[i] {
-			writeNodata(rgba, off, cfg)
-			continue
-		}
-
-		// Generic bands (viridis/plasma)
-		if lut != nil {
-			normalized := (float64(v) - cfg.Min) / range_
-			if normalized < 0 {
-				normalized = 0
-			}
-			if normalized > 1 {
-				normalized = 1
-			}
-			idx := int(normalized * 255)
-			if idx > 255 {
-				idx = 255
-			}
-			if idx == 0 {
-				// sub-range / fill pixels stay transparent, like the tile renderer
-				rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = 0, 0, 0, 0
-				continue
-			}
-			c := (*lut)[idx]
-			rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = c[0], c[1], c[2], 255
-		}
-	}
-
+	renderGenericTile(data, rgba, nodataMask, cfg)
 	return rgba
 }
 
