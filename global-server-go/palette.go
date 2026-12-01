@@ -55,7 +55,9 @@ func init() {
 		case "plasma":
 			lut = buildRGBAFromRGB(&plasmaLUT, cfg.Invert)
 		case "temperature":
-			lut = buildTemperatureLUT(cfg.Invert)
+			lut = buildTemperatureLUT(cfg.Min, cfg.Max, cfg.Invert)
+		case "wind":
+			lut = buildWindLUT(cfg.Min, cfg.Max, cfg.Invert)
 		case "ir_enhanced":
 			// Satellite IR: two-segment stretch over the spectral→greys palette
 			// (see buildIREnhancedLUT).
@@ -166,45 +168,168 @@ func buildGreyscaleLUT(invert bool) [256][4]byte {
 	return lut
 }
 
-// buildTemperatureLUT builds a smooth meteorological 2m-temperature palette
-// (deep violet → cold blue → freezing cyan → mild green → warm yellow → hot
-// orange-red → extreme crimson). Designed for -20..+40°C so the 0°C freezing
-// transition falls cleanly on the cyan/ice-blue stop (pos = 1/3).
-func buildTemperatureLUT(invert bool) [256][4]byte {
-	type stop struct {
-		pos float64
-		rgb [3]float64
+// colorStop is a single physical-value anchor in a piecewise-linear RGB ramp.
+type colorStop struct {
+	val float64
+	rgb [3]byte
+}
+
+// temperatureStopsC defines the 2m-temperature colorbar in °C (-40..+50°C):
+// arctic magenta/violet → deep blue → icy cyan at 0°C → mint/green → yellow →
+// orange/red → muted dusty rose/grey for extreme heat.
+var temperatureStopsC = []colorStop{
+	{-40, [3]byte{0xD6, 0x4A, 0xD6}}, // #D64AD6
+	{-35, [3]byte{0xBB, 0x2A, 0xC4}}, // #BB2AC4
+	{-30, [3]byte{0x9A, 0x1A, 0xB3}}, // #9A1AB3
+	{-25, [3]byte{0x49, 0x0F, 0xA5}}, // #490FA5
+	{-20, [3]byte{0x13, 0x32, 0xB2}}, // #1332B2
+	{-15, [3]byte{0x18, 0x85, 0xD6}}, // #1885D6
+	{-10, [3]byte{0x48, 0xBA, 0xF2}}, // #48BAF2
+	{-8, [3]byte{0x66, 0xC5, 0xF5}},  // #66C5F5
+	{-6, [3]byte{0x7F, 0xCE, 0xF4}},  // #7FCEF4
+	{-5, [3]byte{0x8E, 0xD3, 0xF4}},  // #8ED3F4
+	{-4, [3]byte{0x9C, 0xD8, 0xF5}},  // #9CD8F5
+	{-3, [3]byte{0xAB, 0xDD, 0xF5}},  // #ABDDF5
+	{-2, [3]byte{0xBA, 0xE5, 0xF5}},  // #BAE5F5
+	{-1, [3]byte{0xCA, 0xED, 0xF5}},  // #CAEDF5
+	{0, [3]byte{0xD9, 0xF5, 0xF5}},   // #D9F5F5
+	{1, [3]byte{0xBB, 0xEB, 0xDD}},   // #BBEBDD
+	{2, [3]byte{0x9C, 0xE0, 0xC6}},   // #9CE0C6
+	{3, [3]byte{0x7E, 0xD6, 0xAE}},   // #7ED6AE
+	{4, [3]byte{0x65, 0xCB, 0x92}},   // #65CB92
+	{5, [3]byte{0x4C, 0xC0, 0x76}},   // #4CC076
+	{6, [3]byte{0x33, 0xB5, 0x5A}},   // #33B55A
+	{8, [3]byte{0x1E, 0xAE, 0x1E}},   // #1EAE1E
+	{10, [3]byte{0x34, 0xB4, 0x00}},  // #34B400
+	{12, [3]byte{0x77, 0xC7, 0x00}},  // #77C700
+	{14, [3]byte{0xD2, 0xDC, 0x00}},  // #D2DC00
+	{18, [3]byte{0xFF, 0xCE, 0x00}},  // #FFCE00
+	{21, [3]byte{0xFF, 0xAF, 0x00}},  // #FFAF00
+	{24, [3]byte{0xFF, 0x83, 0x00}},  // #FF8300
+	{27, [3]byte{0xFF, 0x54, 0x00}},  // #FF5400
+	{30, [3]byte{0xE6, 0x34, 0x00}},  // #E63400
+	{35, [3]byte{0xB1, 0x6A, 0x6A}},  // #B16A6A
+	{40, [3]byte{0x9D, 0x85, 0x85}},  // #9D8585
+	{45, [3]byte{0xA6, 0xA6, 0xA6}},  // #A6A6A6
+	{50, [3]byte{0x78, 0x78, 0x78}},  // #787878
+}
+
+// windStopsKmh defines the 10m wind-speed colorbar in km/h (0..140 km/h):
+// near-white calm → sky blue → teal/green → yellow → orange/red → magenta →
+// deep violet → stepped storm indigo/periwinkle (≥100 km/h).
+// RegionalFlash wind_speed COGs store m/s, so buildWindLUT scales raster values
+// by 3.6 before evaluating these stops.
+var windStopsKmh = []colorStop{
+	{0, [3]byte{0xFA, 0xFC, 0xFE}},   // #FAFCFE
+	{1, [3]byte{0xD7, 0xEB, 0xFA}},   // #D7EBFA
+	{2, [3]byte{0xBF, 0xE0, 0xF7}},   // #BFE0F7
+	{3, [3]byte{0xAA, 0xD5, 0xF4}},   // #AAD5F4
+	{4, [3]byte{0x96, 0xCC, 0xF1}},   // #96CCF1
+	{5, [3]byte{0x82, 0xC3, 0xEE}},   // #82C3EE
+	{6, [3]byte{0x6F, 0xBA, 0xEC}},   // #6FBAEC
+	{7, [3]byte{0x5C, 0xB2, 0xE9}},   // #5CB2E9
+	{8, [3]byte{0x46, 0xAA, 0xE6}},   // #46AAE6
+	{9, [3]byte{0x3F, 0xBE, 0xD0}},   // #3FBED0
+	{10, [3]byte{0x39, 0xD0, 0xB8}},  // #39D0B8
+	{11, [3]byte{0x45, 0xD4, 0x90}},  // #45D490
+	{12, [3]byte{0x52, 0xD6, 0x5F}},  // #52D65F
+	{13, [3]byte{0x6F, 0xD8, 0x4C}},  // #6FD84C
+	{14, [3]byte{0x87, 0xD9, 0x32}},  // #87D932
+	{15, [3]byte{0xA5, 0xDD, 0x2A}},  // #A5DD2A
+	{16, [3]byte{0xC0, 0xE1, 0x1F}},  // #C0E11F
+	{17, [3]byte{0xD7, 0xEB, 0x1D}},  // #D7EB1D
+	{18, [3]byte{0xED, 0xF5, 0x1A}},  // #EDF51A
+	{19, [3]byte{0xEF, 0xED, 0x1C}},  // #EFED1C
+	{20, [3]byte{0xF1, 0xE5, 0x1E}},  // #F1E51E
+	{22, [3]byte{0xF4, 0xD5, 0x21}},  // #F4D521
+	{24, [3]byte{0xF7, 0xC5, 0x24}},  // #F7C524
+	{26, [3]byte{0xF8, 0xB4, 0x25}},  // #F8B425
+	{30, [3]byte{0xFA, 0xA4, 0x27}},  // #FAA427
+	{35, [3]byte{0xFB, 0x79, 0x29}},  // #FB7929
+	{40, [3]byte{0xFB, 0x4D, 0x2C}},  // #FB4D2C
+	{45, [3]byte{0xEB, 0x2D, 0x3C}},  // #EB2D3C
+	{50, [3]byte{0xFF, 0x28, 0x6E}},  // #FF286E
+	{55, [3]byte{0xFF, 0x32, 0xA0}},  // #FF32A0
+	{60, [3]byte{0xEB, 0x3C, 0xDC}},  // #EB3CDC
+	{65, [3]byte{0xFC, 0x61, 0xF8}},  // #FC61F8
+	{70, [3]byte{0xD8, 0x4B, 0xE0}},  // #D84BE0
+	{75, [3]byte{0xB6, 0x3F, 0xCB}},  // #B63FCB
+	{80, [3]byte{0x93, 0x34, 0xB5}},  // #9334B5
+	{85, [3]byte{0x7A, 0x2C, 0xA6}},  // #7A2CA6
+	{90, [3]byte{0x64, 0x26, 0x96}},  // #642696
+	{95, [3]byte{0x55, 0x22, 0x88}},  // #552288
+	{100, [3]byte{0xA5, 0xA5, 0xFF}}, // #A5A5FF
+	{105, [3]byte{0xA5, 0xA5, 0xFF}}, // #A5A5FF
+	{110, [3]byte{0x87, 0x87, 0xFF}}, // #8787FF
+	{115, [3]byte{0x87, 0x87, 0xFF}}, // #8787FF
+	{120, [3]byte{0x69, 0x69, 0xFF}}, // #6969FF
+	{125, [3]byte{0x69, 0x69, 0xFF}}, // #6969FF
+	{130, [3]byte{0x52, 0x52, 0xE6}}, // #5252E6
+	{135, [3]byte{0x52, 0x52, 0xE6}}, // #5252E6
+	{140, [3]byte{0x3C, 0x3C, 0xCC}}, // #3C3CCC
+}
+
+// buildTemperatureLUT builds a 256-entry opaque RGBA LUT for 2m temperature
+// (°C) over [min, max], preserving physical °C stop anchors even if Min/Max
+// are overridden via environment variables.
+func buildTemperatureLUT(min, max float64, invert bool) [256][4]byte {
+	return buildStopsLUT(temperatureStopsC, min, max, 1.0, invert)
+}
+
+// buildWindLUT builds a 256-entry opaque RGBA LUT for 10m wind speed (m/s
+// rasters) over [min, max] m/s by converting each sample to km/h (×3.6) and
+// interpolating windStopsKmh.
+func buildWindLUT(min, max float64, invert bool) [256][4]byte {
+	return buildStopsLUT(windStopsKmh, min, max, 3.6, invert)
+}
+
+// buildStopsLUT resamples a piecewise-linear sequence of physical-unit color
+// stops into a 256-entry opaque RGBA LUT over [min, max]. `scale` converts
+// raster units into the stop table's units (e.g. 1.0 for °C, 3.6 for m/s→km/h).
+func buildStopsLUT(stops []colorStop, min, max, scale float64, invert bool) [256][4]byte {
+	if max <= min {
+		max = min + 1
 	}
-	stops := []stop{
-		{0.000, [3]float64{98, 25, 145}},  // -20°C deep arctic violet
-		{0.167, [3]float64{35, 70, 195}},  // -10°C cold blue
-		{0.333, [3]float64{0, 185, 245}},  //   0°C freezing cyan
-		{0.500, [3]float64{40, 200, 90}},  // +10°C mild green
-		{0.667, [3]float64{250, 225, 40}}, // +20°C warm yellow
-		{0.833, [3]float64{245, 95, 20}},  // +30°C hot orange-red
-		{1.000, [3]float64{155, 0, 45}},   // +40°C extreme crimson
+	var lut [256][4]byte
+	if len(stops) == 0 {
+		return lut
 	}
 
-	var lut [256][4]byte
 	for i := 0; i < 256; i++ {
 		t := float64(i) / 255.0
 		if invert {
 			t = 1.0 - t
 		}
-		var r, g, b float64
-		for s := 0; s < len(stops)-1; s++ {
-			a, z := stops[s], stops[s+1]
-			if t >= a.pos && t <= z.pos {
-				f := (t - a.pos) / (z.pos - a.pos)
-				r = a.rgb[0] + f*(z.rgb[0]-a.rgb[0])
-				g = a.rgb[1] + f*(z.rgb[1]-a.rgb[1])
-				b = a.rgb[2] + f*(z.rgb[2]-a.rgb[2])
-				break
-			}
-		}
-		lut[i] = [4]byte{byte(math.Round(r)), byte(math.Round(g)), byte(math.Round(b)), 255}
+		v := (min + t*(max-min)) * scale
+		lut[i] = evalColorStops(stops, v)
 	}
 	return lut
+}
+
+func evalColorStops(stops []colorStop, v float64) [4]byte {
+	first := stops[0]
+	if v <= first.val {
+		return [4]byte{first.rgb[0], first.rgb[1], first.rgb[2], 255}
+	}
+	last := stops[len(stops)-1]
+	if v >= last.val {
+		return [4]byte{last.rgb[0], last.rgb[1], last.rgb[2], 255}
+	}
+	for s := 0; s < len(stops)-1; s++ {
+		a, z := stops[s], stops[s+1]
+		if v >= a.val && v <= z.val {
+			span := z.val - a.val
+			if span <= 0 {
+				return [4]byte{z.rgb[0], z.rgb[1], z.rgb[2], 255}
+			}
+			f := (v - a.val) / span
+			r := float64(a.rgb[0]) + f*(float64(z.rgb[0])-float64(a.rgb[0]))
+			g := float64(a.rgb[1]) + f*(float64(z.rgb[1])-float64(a.rgb[1]))
+			b := float64(a.rgb[2]) + f*(float64(z.rgb[2])-float64(a.rgb[2]))
+			return [4]byte{byte(math.Round(r)), byte(math.Round(g)), byte(math.Round(b)), 255}
+		}
+	}
+	return [4]byte{last.rgb[0], last.rgb[1], last.rgb[2], 255}
 }
 
 // Segment lengths inside irEnhancedLUT (spectral = cold end incl. black,

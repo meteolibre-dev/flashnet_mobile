@@ -24,7 +24,7 @@ type BandConfig struct {
 	Name     string  `json:"name"`
 	Min      float64 `json:"min"`
 	Max      float64 `json:"max"`
-	Colormap string  `json:"colormap"` // "radar_rain", "ir_enhanced", "temperature", "plasma", "viridis", "greyscale"
+	Colormap string  `json:"colormap"` // "radar_rain", "ir_enhanced", "temperature", "wind", "plasma", "viridis", "greyscale"
 	Invert   bool    `json:"invert"`
 	DType    string  `json:"dtype"`
 
@@ -100,8 +100,8 @@ var BANDS = map[string]*BandConfig{
 	},
 	"t2m": {
 		Name:                "2m Temperature (°C)",
-		Min:                 -20,
-		Max:                 40,
+		Min:                 -40,
+		Max:                 50,
 		Colormap:            "temperature",
 		Invert:              false,
 		DType:               "float32",
@@ -112,8 +112,8 @@ var BANDS = map[string]*BandConfig{
 	"wind_speed": {
 		Name:                "10m Wind Speed (m/s)",
 		Min:                 0,
-		Max:                 30,
-		Colormap:            "plasma",
+		Max:                 38.89, // 140 km/h in m/s (matches wind palette 0..140 km/h)
+		Colormap:            "wind",
 		Invert:              false,
 		DType:               "float32",
 		FileBand:            "wind_speed",

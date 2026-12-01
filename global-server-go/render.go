@@ -49,7 +49,7 @@ func generateTileRGBA(data []float32, band string, nodata *float64, tileSize int
 }
 
 // renderGenericTile applies a pre-computed colormap LUT (radar_rain,
-// ir_enhanced, temperature, plasma, viridis, greyscale) or a grayscale
+// ir_enhanced, temperature, wind, plasma, viridis, greyscale) or a grayscale
 // fallback into rgba (len(data)*4 bytes).
 func renderGenericTile(data []float32, rgba []byte, nodataMask []bool, cfg *BandConfig) {
 	range_ := cfg.Max - cfg.Min

@@ -28,11 +28,14 @@ model (0.05° / 3h, 24h rollout), based on [lightning-server-go](../lightning-se
   `≤ -20°C` on the spectral ramp, warm surfaces/low clouds `> -20°C` on the
   greyscale ramp; tune split with `BAND_SAT_IR11_SPLIT`).
 - **`t2m`** (`forecast_{cerra_ts}_t2m.tiff`, valid at `t0 + 3k`): 2m
-  temperature in `°C` (`-20..+40°C`), rendered with the `temperature`
-  meteorological palette (violet → blue → cyan at `0°C` → green → yellow →
-  orange → crimson).
+  temperature in `°C` (`-40..+50°C`), rendered with the `temperature`
+  meteorological palette (magenta/violet → deep blue → icy cyan at `0°C` →
+  mint/green → yellow → orange/red → dusty grey above `35°C`).
 - **`wind_speed`** (`forecast_{cerra_ts}_wind_speed.tiff`, valid at `t0 + 3k`):
-  10m wind speed in `m/s` (`0..30 m/s`), rendered with `plasma`.
+  10m wind speed in `m/s` (`0..38.89 m/s`, i.e. `0..140 km/h`), rendered with
+  the `wind` palette (km/h color stops evaluated after `×3.6` conversion:
+  near-white → sky blue → teal/green → yellow → orange/red → magenta → violet →
+  stepped storm indigo `≥ 100 km/h`).
 
 Legacy global-model aliases (`radar_dbz → radar`, `sat_ch0 → sat_ir11`,
 `metar_tmpc → t2m`) are also accepted on tile/info/point/preview endpoints for
@@ -78,9 +81,9 @@ Requires Go 1.22+ and `libgdal-dev` (cgo).
 | `GDAL_CACHEMAX` | `500` | GDAL internal cache (MB) |
 | `BAND_SAT_IR11_MIN/MAX` | `-75` / `35` | IR 11.2µm (°C, low = cold) render range override |
 | `BAND_SAT_IR11_SPLIT` | `-20` | IR cold-spectral ↔ warm-greys boundary (°C) |
-| `BAND_T2M_MIN/MAX` | `-20` / `40` | 2m temperature (°C) render range override |
-| `BAND_WIND_SPEED_MIN/MAX` | `0` / `30` | 10m wind speed (m/s) render range override |
-| `BAND_<NAME>_COLORMAP` | per band | Colormap override: `radar_rain`, `ir_enhanced`, `temperature`, `plasma`, `viridis`, `greyscale` |
+| `BAND_T2M_MIN/MAX` | `-40` / `50` | 2m temperature (°C) render range override |
+| `BAND_WIND_SPEED_MIN/MAX` | `0` / `38.89` | 10m wind speed (m/s, 0..140 km/h) render range override |
+| `BAND_<NAME>_COLORMAP` | per band | Colormap override: `radar_rain`, `ir_enhanced`, `temperature`, `wind`, `plasma`, `viridis`, `greyscale` |
 | `BAND_<NAME>_INVERT` | per band | Flip a band's colormap direction (`true`/`false`) |
 | `BAND_<NAME>_NODATA_COLOR` | per band | No-data (NaN) color, `#RRGGBB[AA]`; empty = transparent. Default `#9e9e9e` set for `radar` |
 | `GCS_ANONYMOUS` | — | Force unauthenticated GCS access |

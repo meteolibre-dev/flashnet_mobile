@@ -85,31 +85,111 @@ func TestSatIR11Polarity(t *testing.T) {
 	}
 }
 
-// TestTemperatureAndWindLUTs verifies t2m and wind_speed LUTs and opaque min-clamping.
+// TestTemperatureAndWindLUTs verifies t2m (-40..+50°C) and wind_speed
+// (0..140 km/h rendered from m/s rasters) LUTs and opaque min-clamping.
 func TestTemperatureAndWindLUTs(t *testing.T) {
 	t2mCfg := BANDS["t2m"]
 	if t2mCfg == nil || t2mCfg.colormap == nil {
 		t.Fatal("t2m LUT not built")
 	}
-	// 0°C is at pos 1/3 → freezing cyan (~[0, 185, 245])
-	idx0 := int((0.0 - t2mCfg.Min) / (t2mCfg.Max - t2mCfg.Min) * 255)
-	c0 := (*t2mCfg.colormap)[idx0]
-	if c0[2] < 200 || c0[0] > 40 {
-		t.Errorf("t2m[0°C] = %v, expected freezing cyan", c0)
+	if t2mCfg.Min != -40 || t2mCfg.Max != 50 {
+		t.Fatalf("t2m range = [%v, %v], want [-40, 50]", t2mCfg.Min, t2mCfg.Max)
+	}
+
+	assertNearRGBA := func(label string, got, want [4]byte, tol int) {
+		t.Helper()
+		for ch := 0; ch < 4; ch++ {
+			diff := int(got[ch]) - int(want[ch])
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > tol {
+				t.Errorf("%s = %v, want ~%v (channel %d diff %d > %d)", label, got, want, ch, diff, tol)
+				return
+			}
+		}
+	}
+
+	// Temperature anchor spot checks (within 1 LUT quantization step ≈ 0.35°C)
+	t2mCases := []struct {
+		tempC float64
+		want  [4]byte
+		tol   int
+	}{
+		{-40, [4]byte{0xD6, 0x4A, 0xD6, 255}, 0}, // exact min endpoint
+		{-20, [4]byte{0x13, 0x32, 0xB2, 255}, 8}, // deep cold blue
+		{0, [4]byte{0xD9, 0xF5, 0xF5, 255}, 8},   // icy cyan at 0°C
+		{10, [4]byte{0x34, 0xB4, 0x00, 255}, 10}, // green
+		{18, [4]byte{0xFF, 0xCE, 0x00, 255}, 10}, // yellow
+		{30, [4]byte{0xE6, 0x34, 0x00, 255}, 10}, // hot orange-red
+		{50, [4]byte{0x78, 0x78, 0x78, 255}, 0},  // exact max endpoint
+	}
+	for _, tc := range t2mCases {
+		idx := int(math.Round((tc.tempC - t2mCfg.Min) / (t2mCfg.Max - t2mCfg.Min) * 255.0))
+		got := (*t2mCfg.colormap)[idx]
+		assertNearRGBA("t2m", got, tc.want, tc.tol)
+	}
+
+	// Wind speed anchor spot checks (rasters in m/s, stops in km/h)
+	windCfg := BANDS["wind_speed"]
+	if windCfg == nil || windCfg.colormap == nil {
+		t.Fatal("wind_speed LUT not built")
+	}
+	if windCfg.Colormap != "wind" {
+		t.Fatalf("wind_speed colormap = %q, want wind", windCfg.Colormap)
+	}
+	windCases := []struct {
+		kmh  float64
+		want [4]byte
+		tol  int
+	}{
+		{0, [4]byte{0xFA, 0xFC, 0xFE, 255}, 0},   // exact calm endpoint
+		{10, [4]byte{0x39, 0xD0, 0xB8, 255}, 12}, // teal (2.78 m/s)
+		{20, [4]byte{0xF1, 0xE5, 0x1E, 255}, 10}, // yellow (5.56 m/s)
+		{40, [4]byte{0xFB, 0x4D, 0x2C, 255}, 10}, // red-orange (11.11 m/s)
+		{60, [4]byte{0xEB, 0x3C, 0xDC, 255}, 10}, // magenta (16.67 m/s)
+		{95, [4]byte{0x55, 0x22, 0x88, 255}, 12}, // deep violet (26.39 m/s)
+		{102, [4]byte{0xA5, 0xA5, 0xFF, 255}, 0}, // flat plateau 100..105 km/h
+		{140, [4]byte{0x3C, 0x3C, 0xCC, 255}, 0}, // exact max endpoint (38.89 m/s)
+	}
+	for _, tc := range windCases {
+		ms := tc.kmh / 3.6
+		idx := int(math.Round((ms - windCfg.Min) / (windCfg.Max - windCfg.Min) * 255.0))
+		if idx > 255 {
+			idx = 255
+		}
+		got := (*windCfg.colormap)[idx]
+		assertNearRGBA("wind_speed", got, tc.want, tc.tol)
 	}
 
 	// Render check: values below Min stay opaque for t2m, wind_speed, sat_ir11,
 	// while radar renders dry values (< 5 dBZ) transparent and NaN grey.
-	data := []float32{-30, 0, float32(math.NaN())}
+	data := []float32{-50, 0, float32(math.NaN())}
 	nodataMask := []bool{false, false, true}
 
 	t2mRGBA := make([]byte, len(data)*4)
 	renderGenericTile(data, t2mRGBA, nodataMask, t2mCfg)
 	if t2mRGBA[3] != 255 {
-		t.Errorf("t2m[-30°C] alpha = %d, want 255 (opaque)", t2mRGBA[3])
+		t.Errorf("t2m[-50°C] alpha = %d, want 255 (opaque)", t2mRGBA[3])
+	}
+	if t2mRGBA[0] != 0xD6 || t2mRGBA[1] != 0x4A || t2mRGBA[2] != 0xD6 {
+		t.Errorf("t2m[-50°C] = %v, want clamped -40°C color #D64AD6", t2mRGBA[0:4])
 	}
 	if t2mRGBA[2*4+3] != 0 {
 		t.Errorf("t2m[NaN] alpha = %d, want 0 (transparent)", t2mRGBA[2*4+3])
+	}
+
+	windData := []float32{0, 102.0 / 3.6, float32(math.NaN())}
+	windRGBA := make([]byte, len(windData)*4)
+	renderGenericTile(windData, windRGBA, nodataMask, windCfg)
+	if windRGBA[0] != 0xFA || windRGBA[1] != 0xFC || windRGBA[2] != 0xFE || windRGBA[3] != 255 {
+		t.Errorf("wind[0 m/s] = %v, want #FAFCFE opaque", windRGBA[0:4])
+	}
+	if windRGBA[4] != 0xA5 || windRGBA[5] != 0xA5 || windRGBA[6] != 0xFF || windRGBA[7] != 255 {
+		t.Errorf("wind[102 km/h] = %v, want #A5A5FF opaque", windRGBA[4:8])
+	}
+	if windRGBA[2*4+3] != 0 {
+		t.Errorf("wind[NaN] alpha = %d, want 0 (transparent)", windRGBA[2*4+3])
 	}
 
 	radCfg := BANDS["radar"]
