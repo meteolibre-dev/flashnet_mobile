@@ -23,10 +23,11 @@ model (0.05° / 3h, 24h rollout), based on [lightning-server-go](../lightning-se
   outside OPERA coverage (`NaN`) render grey (`#9e9e9e`, override with
   `BAND_RADAR_NODATA_COLOR`).
 - **`sat_ir11`** (`forecast_{obs_ts}_sat_ir11.tiff`, valid at `t0 + 3k + 2h`):
-  SatWeave IR 11.2µm brightness temperature in `°C` (`-75..+35°C`), rendered
-  with the two-segment `ir_enhanced` palette (`Invert=true`, cold cloud tops
-  `≤ -20°C` on the spectral ramp, warm surfaces/low clouds `> -20°C` on the
-  greyscale ramp; tune split with `BAND_SAT_IR11_SPLIT`).
+  SatWeave IR 11.2µm brightness temperature in `°C` (`-98..+54°C`), rendered
+  with the enhanced-IR `ir_enhanced` physical-stop palette (Meteologix IR
+  simulation scale: overshooting grey/white `≤ -90°C` → lavender/magenta →
+  brown/orange/yellow/green/blue/cyan cloud tops `≤ -15°C` → white-to-black
+  greyscale warm surfaces `≥ -14.5°C`).
 - **`t2m`** (`forecast_{cerra_ts}_t2m.tiff`, valid at `t0 + 3k`): 2m
   temperature in `°C` (`-40..+50°C`), rendered with the `temperature`
   meteorological palette (magenta/violet → deep blue → icy cyan at `0°C` →
@@ -79,8 +80,7 @@ Requires Go 1.22+ and `libgdal-dev` (cgo).
 | `TILE_CACHE_MAX_SIZE` | `2000` | Max LRU tile cache entries |
 | `COG_POOL_MAX_SIZE` | `50` | Max open GDAL datasets |
 | `GDAL_CACHEMAX` | `500` | GDAL internal cache (MB) |
-| `BAND_SAT_IR11_MIN/MAX` | `-75` / `35` | IR 11.2µm (°C, low = cold) render range override |
-| `BAND_SAT_IR11_SPLIT` | `-20` | IR cold-spectral ↔ warm-greys boundary (°C) |
+| `BAND_SAT_IR11_MIN/MAX` | `-98` / `54` | IR 11.2µm (°C, low = cold) render range override |
 | `BAND_T2M_MIN/MAX` | `-40` / `50` | 2m temperature (°C) render range override |
 | `BAND_WIND_SPEED_MIN/MAX` | `0` / `38.89` | 10m wind speed (m/s, 0..140 km/h) render range override |
 | `BAND_<NAME>_COLORMAP` | per band | Colormap override: `radar_rain`, `ir_enhanced`, `temperature`, `wind`, `plasma`, `viridis`, `greyscale` |

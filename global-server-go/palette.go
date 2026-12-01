@@ -10,14 +10,10 @@ import (
 	"strings"
 )
 
-// viridisLUT and plasmaLUT are the exact matplotlib colormaps (256 entries).
-// Generated from the BIDS/colormap reference data (CC0).
-//
-// irEnhancedLUT is the satellite enhanced-IR palette (spectral → greys),
-// filled in by colormap_data.go's init().
+// viridisLUT and plasmaLUT are the exact matplotlib colormaps (256 entries),
+// generated from the BIDS/colormap reference data (CC0) in colormap_data.go.
 var viridisLUT [256][3]byte
 var plasmaLUT [256][3]byte
-var irEnhancedLUT [256][3]byte
 
 // PrecomputedColormaps maps band name → 256-entry RGBA LUT.
 var PrecomputedColormaps = map[string]*[256][4]byte{}
@@ -59,9 +55,9 @@ func init() {
 		case "wind":
 			lut = buildWindLUT(cfg.Min, cfg.Max, cfg.Invert)
 		case "ir_enhanced":
-			// Satellite IR: two-segment stretch over the spectral→greys palette
-			// (see buildIREnhancedLUT).
-			lut = buildIREnhancedLUT(cfg.Min, cfg.Max, cfg.SplitValue, cfg.Invert)
+			// Satellite IR brightness temperature (°C): physical-stop enhanced-IR
+			// palette (-98..+54°C, cold spectral cloud tops ≤ -15°C → warm greyscale).
+			lut = buildIREnhancedLUT(cfg.Min, cfg.Max, cfg.Invert)
 		case "radar_rain":
 			// Radar reflectivity: the operational rain-rate colorbar from
 			// lightning-server-go (palette_radar_35.py), stretched over the
@@ -332,86 +328,141 @@ func evalColorStops(stops []colorStop, v float64) [4]byte {
 	return [4]byte{last.rgb[0], last.rgb[1], last.rgb[2], 255}
 }
 
-// Segment lengths inside irEnhancedLUT (spectral = cold end incl. black,
-// greys = warm end). The palette's own spectral↔greys transition falls at
-// src index ~163.
-const (
-	irSpectralLen = 163 // src[0..162]:   black → dark red → … → navy
-	irGreysLen    = 93  // src[163..255]: light grey → dark grey
-)
+// satIRStopsC defines the enhanced Satellite IR brightness-temperature palette
+// in °C (-98.5..+52.5°C, Meteologix IR simulation scale):
+//   - ≤ -90°C: dark grey → white (extreme overshooting tops)
+//   - -89..-70°C: pale lavender → magenta → deep purple
+//   - -69..-58°C: dark brown → rust → bright orange
+//   - -57..-49°C: orange → gold → vivid yellow
+//   - -48..-31°C: chartreuse → vivid green → teal
+//   - -30..-15°C: cobalt blue → sky blue → bright/ice cyan
+//   - ≥ -14.5°C: pure white → smooth greyscale → near-black (+52.5°C)
+var satIRStopsC = []colorStop{
+	{-98.5, [3]byte{0x72, 0x6D, 0x6C}}, // #726D6C
+	{-97.5, [3]byte{0x87, 0x83, 0x82}}, // #878382
+	{-96.5, [3]byte{0x98, 0x94, 0x92}}, // #989492
+	{-95.5, [3]byte{0xA2, 0x9E, 0x9C}}, // #A29E9C
+	{-94.5, [3]byte{0xAC, 0xA8, 0xA6}}, // #ACA8A6
+	{-93.5, [3]byte{0xB7, 0xB4, 0xB2}}, // #B7B4B2
+	{-92.5, [3]byte{0xCD, 0xCB, 0xCB}}, // #CDCBCB
+	{-91.5, [3]byte{0xDA, 0xDA, 0xD9}}, // #DADAD9
+	{-90.5, [3]byte{0xE1, 0xE1, 0xE1}}, // #E1E1E1
+	{-89.5, [3]byte{0xF6, 0xF3, 0xF7}}, // #F6F3F7
+	{-88.5, [3]byte{0xEC, 0xEA, 0xEC}}, // #ECEAEC
+	{-87.5, [3]byte{0xF0, 0xEA, 0xF2}}, // #F0EAF2
+	{-86.5, [3]byte{0xE6, 0xD9, 0xE9}}, // #E6D9E9
+	{-85.5, [3]byte{0xDC, 0xC2, 0xE0}}, // #DCC2E0
+	{-84.5, [3]byte{0xD9, 0xBA, 0xDF}}, // #D9BADF
+	{-83.5, [3]byte{0xCA, 0xAA, 0xD0}}, // #CAAAD0
+	{-82.5, [3]byte{0xBD, 0x93, 0xC5}}, // #BD93C5
+	{-81.5, [3]byte{0xB9, 0x89, 0xBF}}, // #B989BF
+	{-80.5, [3]byte{0xB0, 0x79, 0xB8}}, // #B079B8
+	{-79.5, [3]byte{0xA4, 0x62, 0xAC}}, // #A462AC
+	{-78.5, [3]byte{0x9D, 0x58, 0xA7}}, // #9D58A7
+	{-77.5, [3]byte{0x95, 0x4B, 0x9E}}, // #954B9E
+	{-76.5, [3]byte{0x92, 0x3F, 0x99}}, // #923F99
+	{-75.5, [3]byte{0x89, 0x37, 0x8D}}, // #89378D
+	{-74.5, [3]byte{0x78, 0x26, 0x76}}, // #782676
+	{-73.5, [3]byte{0x6F, 0x1E, 0x6A}}, // #6F1E6A
+	{-72.5, [3]byte{0x67, 0x17, 0x5E}}, // #67175E
+	{-71.5, [3]byte{0x5E, 0x0F, 0x53}}, // #5E0F53
+	{-70.5, [3]byte{0x56, 0x0C, 0x47}}, // #560C47
+	{-69.5, [3]byte{0x58, 0x35, 0x27}}, // #583527
+	{-68.5, [3]byte{0x6D, 0x3C, 0x25}}, // #6D3C25
+	{-67.5, [3]byte{0x72, 0x3E, 0x25}}, // #723E25
+	{-66.5, [3]byte{0x82, 0x44, 0x2C}}, // #82442C
+	{-65.5, [3]byte{0x99, 0x4B, 0x2B}}, // #994B2B
+	{-64.5, [3]byte{0xA0, 0x50, 0x2B}}, // #A0502B
+	{-63.5, [3]byte{0xAB, 0x55, 0x2D}}, // #AB552D
+	{-62.5, [3]byte{0xC1, 0x5F, 0x2E}}, // #C15F2E
+	{-61.5, [3]byte{0xCA, 0x5D, 0x37}}, // #CA5D37
+	{-60.5, [3]byte{0xD5, 0x63, 0x36}}, // #D56336
+	{-59.5, [3]byte{0xE9, 0x6B, 0x39}}, // #E96B39
+	{-58.5, [3]byte{0xED, 0x6F, 0x37}}, // #ED6F37
+	{-57.5, [3]byte{0xED, 0x7C, 0x3A}}, // #ED7C3A
+	{-56.5, [3]byte{0xE8, 0x92, 0x3E}}, // #E8923E
+	{-55.5, [3]byte{0xE8, 0x9F, 0x40}}, // #E89F40
+	{-54.5, [3]byte{0xE7, 0xB3, 0x44}}, // #E7B344
+	{-53.5, [3]byte{0xE9, 0xBE, 0x49}}, // #E9BE49
+	{-52.5, [3]byte{0xE8, 0xD9, 0x51}}, // #E8D951
+	{-51.5, [3]byte{0xE3, 0xE2, 0x52}}, // #E3E252
+	{-50.5, [3]byte{0xE3, 0xF0, 0x55}}, // #E3F055
+	{-49.5, [3]byte{0xE7, 0xFC, 0x57}}, // #E7FC57
+	{-48.5, [3]byte{0xDF, 0xFD, 0x57}}, // #DFFD57
+	{-47.5, [3]byte{0xD6, 0xFE, 0x57}}, // #D6FE57
+	{-46.5, [3]byte{0xCC, 0xFC, 0x56}}, // #CCFC56
+	{-45.5, [3]byte{0xBF, 0xFD, 0x56}}, // #BFFD56
+	{-44.5, [3]byte{0xB1, 0xFB, 0x55}}, // #B1FB55
+	{-43.5, [3]byte{0xA5, 0xF8, 0x54}}, // #A5F854
+	{-42.5, [3]byte{0xA2, 0xF8, 0x54}}, // #A2F854
+	{-41.5, [3]byte{0x98, 0xF8, 0x54}}, // #98F854
+	{-40.5, [3]byte{0x8D, 0xF6, 0x53}}, // #8DF653
+	{-39.5, [3]byte{0x84, 0xE9, 0x50}}, // #84E950
+	{-38.5, [3]byte{0x7D, 0xDA, 0x54}}, // #7DDA54
+	{-37.5, [3]byte{0x70, 0xC5, 0x57}}, // #70C557
+	{-36.5, [3]byte{0x69, 0xB7, 0x5E}}, // #69B75E
+	{-35.5, [3]byte{0x5B, 0xA5, 0x6B}}, // #5BA56B
+	{-34.5, [3]byte{0x56, 0x9A, 0x73}}, // #569A73
+	{-33.5, [3]byte{0x53, 0x8C, 0x78}}, // #538C78
+	{-32.5, [3]byte{0x49, 0x7F, 0x7F}}, // #497F7F
+	{-31.5, [3]byte{0x40, 0x72, 0x8B}}, // #40728B
+	{-30.5, [3]byte{0x39, 0x5C, 0x99}}, // #395C99
+	{-29.5, [3]byte{0x2C, 0x45, 0xA5}}, // #2C45A5
+	{-28.5, [3]byte{0x2D, 0x54, 0xAF}}, // #2D54AF
+	{-27.5, [3]byte{0x37, 0x64, 0xA3}}, // #3764A3
+	{-26.5, [3]byte{0x3A, 0x69, 0xB9}}, // #3A69B9
+	{-25.5, [3]byte{0x3E, 0x7A, 0xB5}}, // #3E7AB5
+	{-24.5, [3]byte{0x44, 0x86, 0xC0}}, // #4486C0
+	{-23.5, [3]byte{0x49, 0x92, 0xC6}}, // #4992C6
+	{-22.5, [3]byte{0x4F, 0x9E, 0xCE}}, // #4F9ECE
+	{-21.5, [3]byte{0x57, 0xAE, 0xDC}}, // #57AEDC
+	{-20.5, [3]byte{0x61, 0xC3, 0xD9}}, // #61C3D9
+	{-19.5, [3]byte{0x6E, 0xDE, 0xEA}}, // #6EDEEA
+	{-18.5, [3]byte{0x73, 0xE8, 0xEF}}, // #73E8EF
+	{-17.5, [3]byte{0x7A, 0xFC, 0xFA}}, // #7AFCFA
+	{-16.5, [3]byte{0xA2, 0xFC, 0xFC}}, // #A2FCFC
+	{-15.5, [3]byte{0xCD, 0xFC, 0xFE}}, // #CDFCFE
+	{-14.5, [3]byte{0xFE, 0xFE, 0xFE}}, // #FEFEFE
+	{-13.5, [3]byte{0xFB, 0xFB, 0xFB}}, // #FBFBFB
+	{-12.5, [3]byte{0xF5, 0xF5, 0xF5}}, // #F5F5F5
+	{-11.5, [3]byte{0xF2, 0xF2, 0xF2}}, // #F2F2F2
+	{-10.5, [3]byte{0xEC, 0xEC, 0xEC}}, // #ECECEC
+	{-9.5, [3]byte{0xE9, 0xE9, 0xE9}},  // #E9E9E9
+	{-8.5, [3]byte{0xE3, 0xE3, 0xE3}},  // #E3E3E3
+	{-7.5, [3]byte{0xDD, 0xDD, 0xDD}},  // #DDDDDD
+	{-6.5, [3]byte{0xD7, 0xD7, 0xD7}},  // #D7D7D7
+	{-5.5, [3]byte{0xD1, 0xD1, 0xD1}},  // #D1D1D1
+	{-4.5, [3]byte{0xCB, 0xCB, 0xCB}},  // #CBCBCB
+	{-3.5, [3]byte{0xC5, 0xC5, 0xC5}},  // #C5C5C5
+	{-2.5, [3]byte{0xC2, 0xC2, 0xC2}},  // #C2C2C2
+	{-1.5, [3]byte{0xBC, 0xBC, 0xBC}},  // #BCBCBC
+	{-0.5, [3]byte{0xB9, 0xB9, 0xB9}},  // #B9B9B9
+	{1, [3]byte{0xB0, 0xB0, 0xB0}},     // #B0B0B0
+	{3, [3]byte{0xA7, 0xA7, 0xA7}},     // #A7A7A7
+	{5, [3]byte{0xA1, 0xA1, 0xA1}},     // #A1A1A1
+	{7, [3]byte{0x9B, 0x9B, 0x9B}},     // #9B9B9B
+	{9.25, [3]byte{0x95, 0x95, 0x95}},  // #959595
+	{11.75, [3]byte{0x8C, 0x8C, 0x8C}}, // #8C8C8C
+	{14.25, [3]byte{0x83, 0x83, 0x83}}, // #838383
+	{16.75, [3]byte{0x7A, 0x7A, 0x7A}}, // #7A7A7A
+	{19.5, [3]byte{0x71, 0x71, 0x71}},  // #717171
+	{22.5, [3]byte{0x68, 0x68, 0x68}},  // #686868
+	{25.5, [3]byte{0x5F, 0x5F, 0x5F}},  // #5F5F5F
+	{28.5, [3]byte{0x56, 0x56, 0x56}},  // #565656
+	{31.5, [3]byte{0x4D, 0x4D, 0x4D}},  // #4D4D4D
+	{34.5, [3]byte{0x44, 0x44, 0x44}},  // #444444
+	{37.5, [3]byte{0x3B, 0x3B, 0x3B}},  // #3B3B3B
+	{40.5, [3]byte{0x32, 0x32, 0x32}},  // #323232
+	{43.5, [3]byte{0x29, 0x29, 0x29}},  // #292929
+	{46.5, [3]byte{0x20, 0x20, 0x20}},  // #202020
+	{49.5, [3]byte{0x17, 0x17, 0x17}},  // #171717
+	{52.5, [3]byte{0x11, 0x11, 0x11}},  // #111111
+}
 
-// buildIREnhancedLUT composes the enhanced-IR palette over a data range in
-// two segments, mirroring trollimage's
-//
-//	spectral.set_range(cold…) + greys.set_range(warm…)
-//
-// example (https://trollimage.readthedocs.io/en/latest/colormap.html):
-//
-// When invert == false (scaled counts where high = cold cloud top):
-//   - [min, split]  (warm: surfaces, light cloud) → greyscale ramp:
-//     darkest grey at min → lightest grey at split
-//   - (split, max]  (cold: cloud tops) → spectral ramp:
-//     navy at split → red → black at max
-//
-// When invert == true (brightness temperature in °C/K where low = cold cloud top):
-//   - [min, split]  (cold: cloud tops) → spectral ramp:
-//     black at min → red → navy at split
-//   - (split, max]  (warm: surfaces, light cloud) → greyscale ramp:
-//     lightest grey at split → darkest grey at max
-//
-// In both orientations, `split` is always expressed directly in physical data
-// units (e.g. -20°C for sat_ir11).
-func buildIREnhancedLUT(min, max, split float64, invert bool) [256][4]byte {
-	// sane fallbacks
-	if max <= min {
-		max = min + 1
-	}
-	if split <= min || split >= max {
-		if invert {
-			split = min + 0.4*(max-min)
-		} else {
-			split = min + 0.6*(max-min)
-		}
-	}
-
-	var lut [256][4]byte
-	for i := 0; i < 256; i++ {
-		v := min + float64(i)/255.0*(max-min)
-		var srcIdx int
-		if invert {
-			// Brightness temperature polarity: low/negative = cold, high = warm.
-			if v <= split {
-				// cold segment → spectral (black at min, navy at split)
-				f := (v - min) / (split - min)
-				srcIdx = int(math.Round(f * float64(irSpectralLen-1)))
-			} else {
-				// warm segment → greys (light at split, dark at max)
-				f := (v - split) / (max - split)
-				srcIdx = irSpectralLen + int(math.Round(f*float64(irGreysLen-1)))
-			}
-		} else {
-			// Count polarity: low = warm, high = cold.
-			if v <= split {
-				// warm segment → greys (dark at min, light at split)
-				f := (v - min) / (split - min)
-				srcIdx = 255 - int(math.Round(f*float64(irGreysLen-1)))
-			} else {
-				// cold segment → spectral (navy at split, black at max)
-				f := (v - split) / (max - split)
-				srcIdx = irSpectralLen - 1 - int(math.Round(f*float64(irSpectralLen-1)))
-			}
-		}
-		if srcIdx < 0 {
-			srcIdx = 0
-		}
-		if srcIdx > 255 {
-			srcIdx = 255
-		}
-		c := irEnhancedLUT[srcIdx]
-		lut[i] = [4]byte{c[0], c[1], c[2], 255}
-	}
-
-	return lut
+// buildIREnhancedLUT builds a 256-entry opaque RGBA LUT for satellite IR
+// brightness temperature (°C) over [min, max], preserving physical °C anchors.
+func buildIREnhancedLUT(min, max float64, invert bool) [256][4]byte {
+	return buildStopsLUT(satIRStopsC, min, max, 1.0, invert)
 }
 
 // ---------------------------------------------------------------------------

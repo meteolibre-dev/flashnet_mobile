@@ -88,14 +88,13 @@ var BANDS = map[string]*BandConfig{
 	},
 	"sat_ir11": {
 		Name:                "Satellite IR 11.2µm (°C)",
-		Min:                 -75,
-		Max:                 35,
+		Min:                 -98,
+		Max:                 54,
 		Colormap:            "ir_enhanced",
-		Invert:              true, // brightness temperature (°C): low/negative = cold cloud tops
+		Invert:              false, // physical stops ordered cold (-98°C) → warm (+54°C)
 		DType:               "float32",
 		FileBand:            "sat_ir11",
 		BandIndex:           1,
-		SplitValue:          -20, // cold spectral ≤ -20°C < warm greyscale
 		TransparentBelowMin: false,
 	},
 	"t2m": {

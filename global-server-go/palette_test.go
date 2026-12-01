@@ -39,42 +39,77 @@ func TestRadarRainLUT(t *testing.T) {
 	}
 }
 
-// TestSatIR11Polarity verifies that sat_ir11 (-75..+35°C, split=-20°C,
-// invert=true) puts cold negative cloud tops in the spectral ramp (src[0..162])
-// and warm positive surfaces in the greyscale ramp (src[163..255]).
+// TestSatIR11Polarity verifies that sat_ir11 (-98..+54°C, Meteologix enhanced
+// IR scale) puts cold cloud tops (≤ -15°C) on the colored spectral/purple ramp
+// and warm surfaces/low clouds (≥ -14.5°C) on the white→black greyscale ramp.
 func TestSatIR11Polarity(t *testing.T) {
 	cfg, ok := BANDS["sat_ir11"]
 	if !ok {
 		t.Fatal("sat_ir11 band missing")
+	}
+	if cfg.Min != -98 || cfg.Max != 54 {
+		t.Fatalf("sat_ir11 range = [%v, %v], want [-98, 54]", cfg.Min, cfg.Max)
 	}
 	lut, ok := PrecomputedColormaps["sat_ir11"]
 	if !ok {
 		t.Fatal("sat_ir11 LUT not built")
 	}
 
-	// Coldest extreme (-75°C, idx 0) → irEnhancedLUT[0] (coldest spectral end)
-	cold0 := (*lut)[0]
-	wantCold0 := [4]byte{irEnhancedLUT[0][0], irEnhancedLUT[0][1], irEnhancedLUT[0][2], 255}
-	if cold0 != wantCold0 {
-		t.Errorf("sat_ir11[-75°C] = %v, want coldest spectral %v", cold0, wantCold0)
+	assertNear := func(label string, got, want [4]byte, tol int) {
+		t.Helper()
+		for ch := 0; ch < 4; ch++ {
+			diff := int(got[ch]) - int(want[ch])
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > tol {
+				t.Errorf("%s = %v, want ~%v (channel %d diff %d > %d)", label, got, want, ch, diff, tol)
+				return
+			}
+		}
 	}
 
-	// Warmest extreme (+35°C, idx 255) → irEnhancedLUT[255] (darkest warm grey)
+	// Coldest extreme (-98°C, idx 0) → dark grey overshooting core (#726D6C..#878382)
+	cold0 := (*lut)[0]
+	assertNear("sat_ir11[-98°C]", cold0, [4]byte{0x7C, 0x78, 0x77, 255}, 12)
+
+	// Warmest extreme (+54°C, idx 255) → near-black (#111111)
 	warm255 := (*lut)[255]
-	wantWarm255 := [4]byte{irEnhancedLUT[255][0], irEnhancedLUT[255][1], irEnhancedLUT[255][2], 255}
+	wantWarm255 := [4]byte{0x11, 0x11, 0x11, 255}
 	if warm255 != wantWarm255 {
-		t.Errorf("sat_ir11[+35°C] = %v, want warmest grey %v", warm255, wantWarm255)
+		t.Errorf("sat_ir11[+54°C] = %v, want warmest grey %v", warm255, wantWarm255)
+	}
+
+	// Key physical °C anchors along the colorbar
+	anchors := []struct {
+		tempC float64
+		want  [4]byte
+		tol   int
+	}{
+		{-72.5, [4]byte{0x67, 0x17, 0x5E, 255}, 12}, // deep purple
+		{-60.5, [4]byte{0xD5, 0x63, 0x36, 255}, 14}, // red-orange
+		{-49.5, [4]byte{0xE7, 0xFC, 0x57, 255}, 12}, // bright yellow
+		{-40.5, [4]byte{0x8D, 0xF6, 0x53, 255}, 12}, // vivid green
+		{-28.5, [4]byte{0x2D, 0x54, 0xAF, 255}, 12}, // cobalt blue
+		{-17.5, [4]byte{0x7A, 0xFC, 0xFA, 255}, 20}, // bright cyan
+		{-14.5, [4]byte{0xFE, 0xFE, 0xFE, 255}, 12}, // pure white greyscale start
+		{0.0, [4]byte{0xB6, 0xB6, 0xB6, 255}, 10},   // light grey at 0°C
+		{30.0, [4]byte{0x52, 0x52, 0x52, 255}, 10},  // dark grey at +30°C
+	}
+	for _, tc := range anchors {
+		idx := int(math.Round((tc.tempC - cfg.Min) / (cfg.Max - cfg.Min) * 255.0))
+		assertNear("sat_ir11", (*lut)[idx], tc.want, tc.tol)
 	}
 
 	// Warm European surface (+15°C) must be greyscale (R ≈ G ≈ B)
-	idx15 := int((15.0 - cfg.Min) / (cfg.Max - cfg.Min) * 255)
+	idx15 := int(math.Round((15.0 - cfg.Min) / (cfg.Max - cfg.Min) * 255.0))
 	c15 := (*lut)[idx15]
-	if abs64(float64(c15[0])-float64(c15[1])) > 10 || abs64(float64(c15[1])-float64(c15[2])) > 10 {
+	if abs64(float64(c15[0])-float64(c15[1])) > 2 || abs64(float64(c15[1])-float64(c15[2])) > 2 {
 		t.Errorf("sat_ir11[+15°C] = %v, expected warm greyscale pixel", c15)
 	}
 
 	// Deep convective cloud top (-50°C) must be in the saturated spectral segment
-	idxM50 := int((-50.0 - cfg.Min) / (cfg.Max - cfg.Min) * 255)
+	idxM50 := int(math.Round((-50.0 - cfg.Min) / (cfg.Max - cfg.Min) * 255.0))
 	cM50 := (*lut)[idxM50]
 	maxDiff := math.Max(
 		math.Max(abs64(float64(cM50[0])-float64(cM50[1])), abs64(float64(cM50[1])-float64(cM50[2]))),
