@@ -116,7 +116,7 @@ var LightningDefaultColor = [4]byte{255, 255, 0, 150}
 
 // Environment-driven configuration
 var (
-	BucketBaseURL = envOr("BUCKET_BASE_URL", "gs://inference_result_meteolibre_forecast/forecasts")
+	BucketBaseURL = envOr("BUCKET_BASE_URL", "gs://inference_result_meteolibre_forecast/forecasts_v2")
 	Port          = envOr("PORT", "3001")
 
 	// Observed-radar (OPERA) source — see obs.go. Same bucket as forecasts.
