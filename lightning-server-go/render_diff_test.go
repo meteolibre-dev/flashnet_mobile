@@ -108,6 +108,10 @@ func diffRadarData(r *rand.Rand) []float32 {
 // ── Tests ─────────────────────────────────────────────────────────────────
 
 func TestRadarLUTMatchesReference(t *testing.T) {
+	origMinDBZ := RadarMinDBZ
+	RadarMinDBZ = 0
+	defer func() { RadarMinDBZ = origMinDBZ }()
+
 	r := rand.New(rand.NewSource(42))
 	var nd float64 = -9999
 

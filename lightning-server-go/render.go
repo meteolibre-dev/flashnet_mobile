@@ -73,6 +73,7 @@ func releaseTileBuffers(tb *tileBuffers) {
 // into pooled scratch memory. The result is valid until releaseTileBuffers is
 // called. Returns nil for an unknown band.
 func renderTile(data []float32, band string, nodata *float64, tileSize int) *tileBuffers {
+	band = canonicalBand(band)
 	if _, ok := BANDS[band]; !ok {
 		return nil
 	}
@@ -113,10 +114,15 @@ func buildNodataMask(data []float32, mask []bool, nodata *float64) {
 // renderRadarTileLUT applies the Z-R transform via the precomputed dBZ→color
 // LUT (dbzColorLUT in palette.go). Semantics match the original two-pass
 // implementation: a pixel is transparent when it is nodata, non-finite,
-// or ≤ 0 dBZ (zero rain = transparent).
+// or ≤ RadarMinDBZ (zero rain / near-zero diffusion noise = transparent).
 func renderRadarTileLUT(data []float32, rgba []byte, nodata *float64, tileSize int) {
 	maxIdx := len(dbzColorLUT) - 1
 	const fmax = math.MaxFloat32 / 2
+
+	minDBZ := float32(RadarMinDBZ)
+	if minDBZ < 0 {
+		minDBZ = 0
+	}
 
 	hasNd := nodata != nil
 	nd := float32(0)
@@ -126,9 +132,9 @@ func renderRadarTileLUT(data []float32, rgba []byte, nodata *float64, tileSize i
 
 	for i, v := range data {
 		off := i * 4
-		// Transparent: nodata, NaN/Inf, or non-positive reflectivity.
+		// Transparent: nodata, NaN/Inf, or reflectivity at/below cutoff.
 		// (NaN fails every comparison, so it lands here — same as before.)
-		if (hasNd && v == nd) || !(v >= -fmax && v <= fmax) || v <= 0 {
+		if (hasNd && v == nd) || !(v >= -fmax && v <= fmax) || v <= minDBZ {
 			rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = 0, 0, 0, 0
 			continue
 		}
@@ -156,9 +162,11 @@ func renderLightningTile(data []float32, rgba []byte, nodataMask []bool, cfg *Ba
 		rangeVal = 1
 	}
 
+	minVal := float32(LightningMinVal)
+
 	for i, v := range data {
 		off := i * 4
-		if nodataMask[i] {
+		if nodataMask[i] || (minVal > 0 && v < minVal) {
 			rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = 0, 0, 0, 0
 			continue
 		}
@@ -228,9 +236,11 @@ func renderGenericTile(data []float32, rgba []byte, nodataMask []bool, cfg *Band
 		return
 	}
 
+	minVal := float32(LightningMinVal)
+
 	for i, v := range data {
 		off := i * 4
-		if nodataMask[i] {
+		if nodataMask[i] || (minVal > 0 && v < minVal) {
 			rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = 0, 0, 0, 0
 			continue
 		}

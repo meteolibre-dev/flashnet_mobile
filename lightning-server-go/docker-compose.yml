@@ -7,7 +7,7 @@ services:
       - "3001:8080"
     environment:
       - PORT=8080
-      - BUCKET_BASE_URL=gs://inference_result_meteolibre_forecast/forecasts
+      - BUCKET_BASE_URL=gs://inference_result_meteolibre_forecast/forecasts_v2
       - GOMAXPROCS=4
       - GDAL_CACHEMAX=500
       # For GCS auth, set one of:

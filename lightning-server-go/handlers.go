@@ -115,11 +115,15 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	setNoStore(w)
 	writeJSON(w, 200, map[string]interface{}{
-		"name":        "Lightning Server Go",
-		"version":     "1.0.0",
-		"description": "COG-based tile server for weather forecasting (Go rewrite)",
-		"bands":       bandNames(),
-		"data_source": BucketBaseURL,
+		"name":            "Lightning Server Go",
+		"version":         "1.0.0",
+		"description":     "COG-based tile server for weather forecasting (Go rewrite)",
+		"bands":           bandNames(),
+		"data_source":     BucketBaseURL,
+		"forecast_prefix": getForecastPrefix(),
+		"forecast_schema": effectiveForecastSchema(),
+		"radar_min_dbz":   RadarMinDBZ,
+		"tile_resampling": TileResampling,
 		"endpoints": []string{
 			"/health", "/bands", "/times", "/available",
 			"/tiles/{z}/{x}/{y}.png", "/tilejson", "/bounds",
@@ -178,7 +182,7 @@ func handleTimes(w http.ResponseWriter, r *http.Request) {
 func handleAvailableHTTP(w http.ResponseWriter, r *http.Request) {
 	setCacheHeaders(w, 60)
 	days := clampInt(queryInt(r, "days", 2), 1, 7)
-	band := queryString(r, "band", "lightning")
+	band := canonicalBand(queryString(r, "band", "lightning"))
 
 	resp, err := handleAvailable(r.Context(), days, band)
 	if err != nil {
@@ -277,7 +281,8 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 	z, _ := strconv.Atoi(m[1])
 	x, _ := strconv.Atoi(m[2])
 	y, _ := strconv.Atoi(m[3])
-	band := queryString(r, "band", "")
+	rawBand := queryString(r, "band", "")
+	band := canonicalBand(rawBand)
 	timeStr := queryString(r, "time", "")
 	runTime := queryString(r, "run_time", "")
 	sourceParam := queryString(r, "source", "auto")
@@ -288,7 +293,7 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, ok := BANDS[band]; !ok {
-		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
+		writeError(w, 400, fmt.Sprintf("Invalid band: %s", rawBand))
 		return
 	}
 
@@ -368,12 +373,13 @@ func handleTilePNG(w http.ResponseWriter, r *http.Request) {
 
 func handleTileJSON(w http.ResponseWriter, r *http.Request) {
 	setCacheHeaders(w, 300)
-	band := queryString(r, "band", "")
+	rawBand := queryString(r, "band", "")
+	band := canonicalBand(rawBand)
 	timeStr := queryString(r, "time", "")
 	runTime := queryString(r, "run_time", "")
 
 	if _, ok := BANDS[band]; !ok {
-		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
+		writeError(w, 400, fmt.Sprintf("Invalid band: %s", rawBand))
 		return
 	}
 
@@ -408,12 +414,13 @@ func handleTileJSON(w http.ResponseWriter, r *http.Request) {
 
 func handleBounds(w http.ResponseWriter, r *http.Request) {
 	setCacheHeaders(w, 300)
-	band := queryString(r, "band", "")
+	rawBand := queryString(r, "band", "")
+	band := canonicalBand(rawBand)
 	timeStr := queryString(r, "time", "")
 	runTime := queryString(r, "run_time", "")
 
 	if _, ok := BANDS[band]; !ok {
-		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
+		writeError(w, 400, fmt.Sprintf("Invalid band: %s", rawBand))
 		return
 	}
 
@@ -453,13 +460,14 @@ func handleBounds(w http.ResponseWriter, r *http.Request) {
 
 func handleInfo(w http.ResponseWriter, r *http.Request) {
 	setCacheHeaders(w, 300)
-	band := queryString(r, "band", "")
+	rawBand := queryString(r, "band", "")
+	band := canonicalBand(rawBand)
 	timeStr := queryString(r, "time", "")
 	runTime := queryString(r, "run_time", "")
 
 	cfg, ok := BANDS[band]
 	if !ok {
-		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
+		writeError(w, 400, fmt.Sprintf("Invalid band: %s", rawBand))
 		return
 	}
 
@@ -506,11 +514,12 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 	setNoStore(w)
 	lat := queryFloat(r, "lat", 0)
 	lon := queryFloat(r, "lon", 0)
-	band := queryString(r, "band", "lightning")
+	rawBand := queryString(r, "band", "lightning")
+	band := canonicalBand(rawBand)
 
 	cfg, ok := BANDS[band]
 	if !ok {
-		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
+		writeError(w, 400, fmt.Sprintf("Invalid band: %s", rawBand))
 		return
 	}
 
@@ -568,9 +577,15 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if isRadar {
-			val = dbzToMmh(val)
-			// Round to 2 decimal places
-			val = math.Round(val*100) / 100
+			if val <= RadarMinDBZ {
+				val = 0
+			} else {
+				val = dbzToMmh(val)
+				// Round to 2 decimal places
+				val = math.Round(val*100) / 100
+			}
+		} else if band == "lightning" && LightningMinVal > 0 && val < LightningMinVal {
+			val = 0
 		}
 
 		results = append(results, map[string]interface{}{
@@ -594,13 +609,14 @@ func handlePoint(w http.ResponseWriter, r *http.Request) {
 
 func handlePreview(w http.ResponseWriter, r *http.Request) {
 	setCacheHeaders(w, 300)
-	band := queryString(r, "band", "")
+	rawBand := queryString(r, "band", "")
+	band := canonicalBand(rawBand)
 	timeStr := queryString(r, "time", "")
 	width := clampInt(queryInt(r, "width", 1024), 256, 4096)
 	height := clampInt(queryInt(r, "height", 1024), 256, 4096)
 
 	if _, ok := BANDS[band]; !ok {
-		writeError(w, 400, fmt.Sprintf("Invalid band: %s", band))
+		writeError(w, 400, fmt.Sprintf("Invalid band: %s", rawBand))
 		return
 	}
 
@@ -650,6 +666,7 @@ func handlePreview(w http.ResponseWriter, r *http.Request) {
 
 // generatePreviewRGBA is like generateTileRGBA but for arbitrary dimensions.
 func generatePreviewRGBA(data []float32, band string, nodata *float64, width, height int) []byte {
+	band = canonicalBand(band)
 	cfg, ok := BANDS[band]
 	if !ok {
 		return nil
@@ -684,6 +701,10 @@ func generatePreviewRGBA(data []float32, band string, nodata *float64, width, he
 		}
 
 		if band == "lightning" {
+			if LightningMinVal > 0 && v < float32(LightningMinVal) {
+				rgba[off], rgba[off+1], rgba[off+2], rgba[off+3] = 0, 0, 0, 0
+				continue
+			}
 			// Convert to uint8 first — truncates tiny interpolated values to 0
 			clipped := v
 			if clipped < float32(cfg.Min) {
@@ -712,7 +733,11 @@ func generatePreviewRGBA(data []float32, band string, nodata *float64, width, he
 		}
 
 		if band == "radar" {
-			if v > 0 {
+			minDBZ := float32(RadarMinDBZ)
+			if minDBZ < 0 {
+				minDBZ = 0
+			}
+			if v > minDBZ {
 				z := math.Pow(10.0, float64(v)/10.0)
 				rainRate := math.Pow(z/200.0, 1.0/1.6)
 				if rainRate < 0.01 {

@@ -83,7 +83,7 @@ jobs:
             --cpu 2 \
             --min-instances 0 \
             --max-instances 2 \
-            --set-env-vars BUCKET_BASE_URL=gs://inference_result_meteolibre_forecast/forecasts,GOMAXPROCS=2
+            --set-env-vars BUCKET_BASE_URL=gs://inference_result_meteolibre_forecast/forecasts_v2,GOMAXPROCS=2,RADAR_MIN_DBZ=0.5,LIGHTNING_MIN_VAL=0.05,TILE_RESAMPLING=cubicspline
 
       - name: 'Recette URL'
         run: |
@@ -91,4 +91,5 @@ jobs:
           echo "Recette deployed: $URL"
           echo "Smoke test:"
           curl -s "$URL/health" && echo
+          curl -s "$URL/" | head -c 400 && echo
           curl -s "$URL/obs/status" | head -c 300 && echo

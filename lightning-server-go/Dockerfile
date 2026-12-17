@@ -34,7 +34,7 @@ COPY --from=builder /build/lightning-server-go .
 
 # Environment defaults (overridable at runtime)
 ENV PORT=8080
-ENV BUCKET_BASE_URL=gs://inference_result_meteolibre_forecast/forecasts
+ENV BUCKET_BASE_URL=gs://inference_result_meteolibre_forecast/forecasts_v2
 ENV GOMAXPROCS=4
 
 # GDAL optimizations (same as Python server)
