@@ -43,8 +43,8 @@ func main() {
 	log.Printf("Data source: %s", BucketBaseURL)
 	log.Printf("Bucket: %s | Forecast prefix: %s (schema: %s) | Obs prefix: %s",
 		getBucketName(), getForecastPrefix(), effectiveForecastSchema(), ObsPrefix)
-	log.Printf("Cutoffs: radar_min_dbz=%.2f, lightning_min_val=%.3f | COG pool: %d",
-		RadarMinDBZ, LightningMinVal, COGPoolMaxSize)
+	log.Printf("Cutoffs: radar_min_dbz=%.2f, lightning_min_val=%.3f | Resampling: %s | COG pool: %d",
+		RadarMinDBZ, LightningMinVal, TileResampling, COGPoolMaxSize)
 	log.Printf("GOMAXPROCS: %d", runtime.GOMAXPROCS(0))
 
 	// ── HTTP server ────────────────────────────────────────────────────

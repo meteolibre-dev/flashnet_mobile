@@ -61,7 +61,7 @@ static int goGDALGetGeoTransform(GDALDatasetH ds, double *gt) {
     return GDALGetGeoTransform(ds, gt);
 }
 
-// RasterIO helper: read a window into a float32 buffer with resampling.
+// RasterIO helper: read a window into a float32 buffer with nearest-neighbor.
 static CPLErr goGDALRasterIO(GDALRasterBandH band,
     int xOff, int yOff, int xSize, int ySize,
     float *buf, int bufXSize, int bufYSize) {
@@ -69,15 +69,60 @@ static CPLErr goGDALRasterIO(GDALRasterBandH band,
         xOff, yOff, xSize, ySize,
         buf, bufXSize, bufYSize, GDT_Float32, 0, 0);
 }
+
+// RasterIOEx helper: read a floating-point source window with configurable
+// resampling (e.g. GRIORA_CubicSpline / GRIORA_Bilinear) for smooth, seamless tiles.
+static CPLErr goGDALRasterIOEx(GDALRasterBandH band,
+    int xOff, int yOff, int xSize, int ySize,
+    double dfXOff, double dfYOff, double dfXSize, double dfYSize,
+    int useFloatWin, int resampleAlg,
+    float *buf, int bufXSize, int bufYSize) {
+    GDALRasterIOExtraArg extra;
+    INIT_RASTERIO_EXTRA_ARG(extra);
+    extra.eResampleAlg = (GDALRIOResampleAlg)resampleAlg;
+    if (useFloatWin) {
+        extra.bFloatingPointWindowValidity = 1;
+        extra.dfXOff = dfXOff;
+        extra.dfYOff = dfYOff;
+        extra.dfXSize = dfXSize;
+        extra.dfYSize = dfYSize;
+    }
+    return GDALRasterIOEx(band, GF_Read,
+        xOff, yOff, xSize, ySize,
+        buf, bufXSize, bufYSize, GDT_Float32, 0, 0, &extra);
+}
 */
 import "C"
 
 import (
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"unsafe"
 )
+
+// gdalResampleAlg maps a resampling name to GDAL's GDALRIOResampleAlg enum.
+func gdalResampleAlg(name string) int {
+	switch name {
+	case "nearest", "near":
+		return int(C.GRIORA_NearestNeighbour)
+	case "bilinear":
+		return int(C.GRIORA_Bilinear)
+	case "cubic":
+		return int(C.GRIORA_Cubic)
+	case "cubicspline", "cubic_spline":
+		return int(C.GRIORA_CubicSpline)
+	case "lanczos":
+		return int(C.GRIORA_Lanczos)
+	case "average":
+		return int(C.GRIORA_Average)
+	case "gauss":
+		return int(C.GRIORA_Gauss)
+	default:
+		return int(C.GRIORA_CubicSpline)
+	}
+}
 
 // GdalDataset wraps a GDALDatasetH handle.
 //
@@ -261,6 +306,85 @@ func (b *GdalBand) ReadWindowInto(buf []float32, srcXOff, srcYOff, srcW, srcH, o
 			return errors.New(C.GoString(errMsg))
 		}
 		return errors.New("GDALRasterIO failed")
+	}
+	return nil
+}
+
+// ReadWindowFloatInto reads a floating-point source window with the requested
+// GDAL resampling algorithm (e.g. "cubicspline", "bilinear", "nearest").
+// Uses GDALRasterIOEx with bFloatingPointWindowValidity so adjacent map tiles
+// interpolate continuously across tile boundaries with zero seams.
+func (b *GdalBand) ReadWindowFloatInto(buf []float32, dfXOff, dfYOff, dfXSize, dfYSize float64, outW, outH int, resampling string) error {
+	if len(buf) < outW*outH {
+		return errors.New("buffer too small")
+	}
+
+	dsW := b.ds.Width()
+	dsH := b.ds.Height()
+
+	// Clamp floating-point window strictly within [0, dsW] x [0, dsH]
+	if dfXOff < 0 {
+		dfXSize += dfXOff
+		dfXOff = 0
+	}
+	if dfYOff < 0 {
+		dfYSize += dfYOff
+		dfYOff = 0
+	}
+	if dfXOff+dfXSize > float64(dsW) {
+		dfXSize = float64(dsW) - dfXOff
+	}
+	if dfYOff+dfYSize > float64(dsH) {
+		dfYSize = float64(dsH) - dfYOff
+	}
+	if dfXSize <= 0 || dfYSize <= 0 {
+		return errors.New("empty source window")
+	}
+
+	// GDAL contract: 0 <= dfXOff - nXOff < 1.0 and 0 <= nXSize - dfXSize < 1.0
+	nXOff := int(math.Floor(dfXOff))
+	nYOff := int(math.Floor(dfYOff))
+	nXSize := int(math.Ceil(dfXSize))
+	nYSize := int(math.Ceil(dfYSize))
+	if nXSize < 1 {
+		nXSize = 1
+	}
+	if nYSize < 1 {
+		nYSize = 1
+	}
+	if nXOff+nXSize > dsW {
+		nXSize = dsW - nXOff
+	}
+	if nYOff+nYSize > dsH {
+		nYSize = dsH - nYOff
+	}
+	if nXSize < 1 || nYSize < 1 {
+		return errors.New("clamped integer window is empty")
+	}
+
+	alg := gdalResampleAlg(resampling)
+
+	b.ds.mu.Lock()
+	defer b.ds.mu.Unlock()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	C.getLastError()
+
+	rc := C.goGDALRasterIOEx(b.handle,
+		C.int(nXOff), C.int(nYOff), C.int(nXSize), C.int(nYSize),
+		C.double(dfXOff), C.double(dfYOff), C.double(dfXSize), C.double(dfYSize),
+		1, C.int(alg),
+		(*C.float)(unsafe.Pointer(&buf[0])),
+		C.int(outW), C.int(outH))
+
+	if rc != 0 {
+		errMsg := C.getLastError()
+		if errMsg != nil {
+			return errors.New(C.GoString(errMsg))
+		}
+		return errors.New("GDALRasterIOEx failed")
 	}
 	return nil
 }

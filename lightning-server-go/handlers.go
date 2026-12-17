@@ -123,6 +123,7 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 		"forecast_prefix": getForecastPrefix(),
 		"forecast_schema": effectiveForecastSchema(),
 		"radar_min_dbz":   RadarMinDBZ,
+		"tile_resampling": TileResampling,
 		"endpoints": []string{
 			"/health", "/bands", "/times", "/available",
 			"/tiles/{z}/{x}/{y}.png", "/tilejson", "/bounds",

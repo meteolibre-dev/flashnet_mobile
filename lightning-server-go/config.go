@@ -133,6 +133,11 @@ var (
 	RadarMinDBZ     = parseFloatOr(os.Getenv("RADAR_MIN_DBZ"), 0.5)
 	LightningMinVal = parseFloatOr(os.Getenv("LIGHTNING_MIN_VAL"), 0.05)
 
+	// Tile resampling algorithm passed to GDALRasterIOEx ("cubicspline",
+	// "bilinear", "cubic", "lanczos", "average", "gauss", "nearest").
+	// Cubic B-spline smooths 2 km pixels cleanly without ringing or tile seams.
+	TileResampling = strings.ToLower(strings.TrimSpace(envOr("TILE_RESAMPLING", "cubicspline")))
+
 	// Tile cache
 	TileCacheMaxSize = atoiOr(envOr("TILE_CACHE_MAX_SIZE", "2000"), 2000)
 
