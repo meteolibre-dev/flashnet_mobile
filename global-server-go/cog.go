@@ -230,16 +230,16 @@ func readTile(url string, bandIndex, z, x, y, tileSize int) ([]float32, *float64
 	// Get tile bounds in WGS84
 	minLon, minLat, maxLon, maxLat := tileBoundsWGS84(z, x, y)
 
-	// Convert geographic bounds → pixel coordinates
+	// Convert geographic bounds → exact floating-point pixel coordinates
 	srcX1 := (minLon - gt[0]) / gt[1]
 	srcX2 := (maxLon - gt[0]) / gt[1]
 	srcY1 := (maxLat - gt[3]) / gt[5]
 	srcY2 := (minLat - gt[3]) / gt[5]
 
-	fullXOff := math.Floor(math.Min(srcX1, srcX2))
-	fullYOff := math.Floor(math.Min(srcY1, srcY2))
-	fullXEnd := math.Ceil(math.Max(srcX1, srcX2))
-	fullYEnd := math.Ceil(math.Max(srcY1, srcY2))
+	fullXOff := math.Min(srcX1, srcX2)
+	fullYOff := math.Min(srcY1, srcY2)
+	fullXEnd := math.Max(srcX1, srcX2)
+	fullYEnd := math.Max(srcY1, srcY2)
 	fullW := fullXEnd - fullXOff
 	fullH := fullYEnd - fullYOff
 
@@ -301,20 +301,31 @@ func readTile(url string, bandIndex, z, x, y, tileSize int) ([]float32, *float64
 		return nil, nil, fmt.Errorf("no band %d in %s", bandIndex, url)
 	}
 
-	// Read the valid source region, resampled to outW×outH
-	tempBuf := make([]float32, outW*outH)
-	err = band.ReadWindowInto(tempBuf,
-		int(validXOff), int(validYOff), int(validW), int(validH),
-		outW, outH)
-	if err != nil {
-		return nil, nil, fmt.Errorf("GDAL band IO error: %v", err)
-	}
+	// Read the valid source region, smoothly resampled to outW×outH.
+	// Fast path: when the tile lies completely inside the raster, read directly
+	// into buf without an intermediate copy.
+	if outXOff == 0 && outYOff == 0 && outW == tileSize && outH == tileSize {
+		err = band.ReadWindowFloatInto(buf,
+			validXOff, validYOff, validW, validH,
+			outW, outH, TileResampling)
+		if err != nil {
+			return nil, nil, fmt.Errorf("GDAL band IO error: %v", err)
+		}
+	} else {
+		tempBuf := make([]float32, outW*outH)
+		err = band.ReadWindowFloatInto(tempBuf,
+			validXOff, validYOff, validW, validH,
+			outW, outH, TileResampling)
+		if err != nil {
+			return nil, nil, fmt.Errorf("GDAL band IO error: %v", err)
+		}
 
-	// Copy tempBuf into the correct position within the full tileSize buffer
-	for row := 0; row < outH; row++ {
-		srcStart := row * outW
-		dstStart := (outYOff+row)*tileSize + outXOff
-		copy(buf[dstStart:dstStart+outW], tempBuf[srcStart:srcStart+outW])
+		// Copy tempBuf into the correct position within the full tileSize buffer
+		for row := 0; row < outH; row++ {
+			srcStart := row * outW
+			dstStart := (outYOff+row)*tileSize + outXOff
+			copy(buf[dstStart:dstStart+outW], tempBuf[srcStart:srcStart+outW])
+		}
 	}
 
 	// Get nodata
@@ -357,24 +368,9 @@ func readPreview(url string, bandIndex, targetW, targetH int) ([]float32, int, i
 		return nil, 0, 0, nil, fmt.Errorf("no band %d", bandIndex)
 	}
 
-	// Pick the overview closest to (but ≥) the target size
-	srcW, srcH := width, height
-	ovCount := band.OverviewCount()
-	for i := 0; i < ovCount; i++ {
-		ov := band.Overview(i)
-		if ov == nil {
-			break
-		}
-		if ov.XSize() >= targetW && ov.YSize() >= targetH {
-			srcW = ov.XSize()
-			srcH = ov.YSize()
-		} else {
-			break
-		}
-	}
-
+	// GDAL automatically picks the best internal COG overview for targetW×targetH.
 	buf := make([]float32, targetW*targetH)
-	err = band.ReadWindowInto(buf, 0, 0, srcW, srcH, targetW, targetH)
+	err = band.ReadWindowFloatInto(buf, 0, 0, float64(width), float64(height), targetW, targetH, TileResampling)
 	if err != nil {
 		return nil, 0, 0, nil, fmt.Errorf("GDAL preview IO error: %v", err)
 	}

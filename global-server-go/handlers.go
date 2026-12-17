@@ -118,8 +118,9 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 		"name":        "Global Weather Server Go",
 		"version":     "2.0.0",
 		"description": "COG-based tile server for the RegionalFlash European weather model (0.05°/3h)",
-		"bands":       bandNames(),
-		"data_source": BucketBaseURL,
+		"bands":           bandNames(),
+		"data_source":     BucketBaseURL,
+		"tile_resampling": TileResampling,
 		"endpoints": []string{
 			"/health", "/bands", "/times", "/available", "/airports",
 			"/tiles/{z}/{x}/{y}.png", "/tilejson", "/bounds",

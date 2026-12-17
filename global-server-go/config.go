@@ -162,6 +162,11 @@ var (
 	BucketBaseURL = envOr("BUCKET_BASE_URL", "gs://inference_result_flashedges_forecast/forecasts")
 	Port          = envOr("PORT", "3002")
 
+	// Tile resampling algorithm passed to GDALRasterIOEx ("cubicspline",
+	// "bilinear", "cubic", "lanczos", "average", "gauss", "nearest").
+	// Cubic B-spline smooths 0.05° pixels cleanly without ringing or tile seams.
+	TileResampling = strings.ToLower(strings.TrimSpace(envOr("TILE_RESAMPLING", "cubicspline")))
+
 	// Tile cache
 	TileCacheMaxSize = atoiOr(envOr("TILE_CACHE_MAX_SIZE", "2000"), 2000)
 

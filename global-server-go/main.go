@@ -27,7 +27,7 @@ func main() {
 
 	log.Printf("Starting Global Weather Server Go on port %s", Port)
 	log.Printf("Data source: %s", BucketBaseURL)
-	log.Printf("Bucket name: %s", getBucketName())
+	log.Printf("Bucket name: %s | Resampling: %s", getBucketName(), TileResampling)
 	log.Printf("GOMAXPROCS: %d", runtime.GOMAXPROCS(0))
 
 	// ── HTTP server ────────────────────────────────────────────────────
