@@ -27,18 +27,18 @@ type BandConfig struct {
 	colormap *[256][4]byte // pre-computed 256-entry RGBA LUT (nil for custom/radar)
 }
 
-// Region bounds for point queries (matches frontend REGION)
+// Region bounds for point queries (covers both v1 and expanded v2 Europe domain)
 var Region = struct {
 	West, North, East, South float64
 }{
-	West:  -10.0,
-	North: 65.0,
-	East:  33.0,
-	South: 33.0,
+	West:  -15.0,
+	North: 67.84,
+	East:  36.2,
+	South: 32.0,
 }
 
-// Default bounds for Europe
-var defaultBounds = [4]float64{-10.0, 33.0, 33.0, 65.0}
+// Default bounds for Europe (matches flashnet_v2 native EPSG:4326 grid)
+var defaultBounds = [4]float64{-15.0, 32.0, 36.2, 67.84}
 
 // BANDS maps band name → config. Matches the Python BANDS dict exactly.
 var BANDS = map[string]*BandConfig{
@@ -123,11 +123,21 @@ var (
 	ObsPrefix          = envOr("OBS_PREFIX", "observations")
 	ObsRefreshInterval = time.Duration(atoiOr(envOr("OBS_REFRESH_SECONDS", "60"), 60)) * time.Second
 
+	// Forecast file schema ("v1" uses sat_ch0/sat_ch1, "v2" uses vis06/ir105).
+	// Empty = auto-detect from BucketBaseURL prefix ("v2" if prefix contains "v2").
+	ForecastSchema = strings.ToLower(strings.TrimSpace(os.Getenv("FORECAST_SCHEMA")))
+
+	// Minimum signal cutoffs to suppress near-zero diffusion background noise
+	// in flashnet_v2 (where dry radar/lightning pixels are clipped at 0 rather
+	// than masked to NaN). Override via RADAR_MIN_DBZ / LIGHTNING_MIN_VAL.
+	RadarMinDBZ     = parseFloatOr(os.Getenv("RADAR_MIN_DBZ"), 0.5)
+	LightningMinVal = parseFloatOr(os.Getenv("LIGHTNING_MIN_VAL"), 0.05)
+
 	// Tile cache
 	TileCacheMaxSize = atoiOr(envOr("TILE_CACHE_MAX_SIZE", "2000"), 2000)
 
-	// COG dataset pool (keep GDAL datasets open for reuse)
-	COGPoolMaxSize = atoiOr(envOr("COG_POOL_MAX_SIZE", "50"), 50)
+	// COG dataset pool (keep GDAL datasets open for reuse; 200 fits a full 6h v2 run + obs)
+	COGPoolMaxSize = atoiOr(envOr("COG_POOL_MAX_SIZE", "200"), 200)
 )
 
 func init() {
@@ -168,6 +178,62 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func parseFloatOr(s string, fallback float64) float64 {
+	if s == "" {
+		return fallback
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return fallback
+	}
+	return f
+}
+
+// bandAliases maps v2 GCS/API band names onto the canonical v1 BANDS keys so
+// existing mobile/web clients (using sat_ch0/sat_ch1) and newer clients (using
+// vis06/ir105) both work seamlessly.
+var bandAliases = map[string]string{
+	"vis06": "sat_ch0",
+	"ir105": "sat_ch1",
+}
+
+// v2FileBands maps canonical BANDS keys to flashnet_v2 COG filename suffixes.
+var v2FileBands = map[string]string{
+	"sat_ch0": "vis06",
+	"sat_ch1": "ir105",
+}
+
+// canonicalBand normalizes an API or GCS band name to its canonical BANDS key.
+func canonicalBand(band string) string {
+	if mapped, ok := bandAliases[band]; ok {
+		return mapped
+	}
+	return band
+}
+
+// effectiveForecastSchema returns "v2" or "v1" based on FORECAST_SCHEMA or
+// auto-detection from the configured forecast prefix.
+func effectiveForecastSchema() string {
+	if ForecastSchema == "v1" || ForecastSchema == "v2" {
+		return ForecastSchema
+	}
+	if strings.Contains(strings.ToLower(getForecastPrefix()), "v2") {
+		return "v2"
+	}
+	return "v1"
+}
+
+// gcsBandName returns the filename suffix used on GCS for the given band.
+func gcsBandName(band string) string {
+	canon := canonicalBand(band)
+	if effectiveForecastSchema() == "v2" {
+		if v2Name, ok := v2FileBands[canon]; ok {
+			return v2Name
+		}
+	}
+	return canon
 }
 
 func atoiOr(s string, fallback int) int {

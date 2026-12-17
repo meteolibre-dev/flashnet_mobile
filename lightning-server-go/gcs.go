@@ -28,24 +28,54 @@ import (
 
 var (
 	gcsBucketName     string
+	gcsForecastPrefix string
 	gcsBucketNameOnce sync.Once
 	tsToH5Subfolder   = sync.Map{} // map[timestamp]string
 	gcsService        *storagev1.Service
 	gcsServiceOnce    sync.Once
 )
 
-func getBucketName() string {
+// parseBucketBaseURL splits a GCS base URL such as
+// "gs://bucket/forecasts_v2/" or "https://storage.googleapis.com/bucket/forecasts"
+// into its bucket name and cleaned object prefix (defaulting to "forecasts").
+func parseBucketBaseURL(rawURL string) (bucket, prefix string) {
+	cleaned := strings.TrimSpace(rawURL)
+	var rest string
+	switch {
+	case strings.HasPrefix(cleaned, "gs://"):
+		rest = strings.TrimPrefix(cleaned, "gs://")
+	case strings.Contains(cleaned, "storage.googleapis.com/"):
+		idx := strings.Index(cleaned, "storage.googleapis.com/")
+		rest = cleaned[idx+len("storage.googleapis.com/"):]
+	default:
+		rest = cleaned
+	}
+
+	parts := strings.SplitN(rest, "/", 2)
+	bucket = parts[0]
+	if len(parts) == 2 {
+		prefix = strings.Trim(parts[1], "/")
+	}
+	if prefix == "" {
+		prefix = "forecasts"
+	}
+	return bucket, prefix
+}
+
+func initBucketConfig() {
 	gcsBucketNameOnce.Do(func() {
-		url := BucketBaseURL
-		if strings.HasPrefix(url, "gs://") {
-			gcsBucketName = strings.SplitN(strings.TrimPrefix(url, "gs://"), "/", 2)[0]
-		} else if strings.Contains(url, "storage.googleapis.com/") {
-			gcsBucketName = strings.SplitN(strings.TrimPrefix(url, "https://storage.googleapis.com/"), "/", 2)[0]
-		} else {
-			gcsBucketName = url
-		}
+		gcsBucketName, gcsForecastPrefix = parseBucketBaseURL(BucketBaseURL)
 	})
+}
+
+func getBucketName() string {
+	initBucketConfig()
 	return gcsBucketName
+}
+
+func getForecastPrefix() string {
+	initBucketConfig()
+	return gcsForecastPrefix
 }
 
 func getGCSService() *storagev1.Service {
@@ -65,30 +95,31 @@ func getGCSService() *storagev1.Service {
 // ---------------------------------------------------------------------------
 
 var forecastFileRe = regexp.MustCompile(`forecast_(\d{12})_([^.]+)\.tiff$`)
-var forecastFileReFlat = regexp.MustCompile(`forecasts/[^/]+/forecast_(\d{12})_([^.]+)\.tiff$`)
 
 // getCOGUrl generates the /vsigs/ URL for a given timestamp and band.
 // When run_time is provided, it builds the path directly (skipping GCS scan).
 func getCOGUrl(timestamp, band, runTime string) string {
 	bucket := getBucketName()
+	prefix := getForecastPrefix()
+	fileBand := gcsBandName(band)
 
 	if runTime != "" {
 		runDate := extractRunDate(runTime)
-		return fmt.Sprintf("/vsigs/%s/forecasts/%s/%s/forecast_%s_%s.tiff",
-			bucket, runDate, runTime, timestamp, band)
+		return fmt.Sprintf("/vsigs/%s/%s/%s/%s/forecast_%s_%s.tiff",
+			bucket, prefix, runDate, runTime, timestamp, fileBand)
 	}
 
 	// Fallback: discover subfolder via GCS scan
 	if h5Sub, ok := findH5Subfolder(timestamp); ok {
 		runDate := extractRunDate(h5Sub)
-		return fmt.Sprintf("/vsigs/%s/forecasts/%s/%s/forecast_%s_%s.tiff",
-			bucket, runDate, h5Sub, timestamp, band)
+		return fmt.Sprintf("/vsigs/%s/%s/%s/%s/forecast_%s_%s.tiff",
+			bucket, prefix, runDate, h5Sub, timestamp, fileBand)
 	}
 
 	// Fallback to flat layout
 	dateFolder := fmt.Sprintf("%s-%s-%s", timestamp[:4], timestamp[4:6], timestamp[6:8])
-	return fmt.Sprintf("/vsigs/%s/forecasts/%s/forecast_%s_%s.tiff",
-		bucket, dateFolder, timestamp, band)
+	return fmt.Sprintf("/vsigs/%s/%s/%s/forecast_%s_%s.tiff",
+		bucket, prefix, dateFolder, timestamp, fileBand)
 }
 
 // findH5Subfolder finds the H5 datetime subfolder for a given forecast timestamp.
@@ -105,13 +136,14 @@ func findH5Subfolder(timestamp string) (string, bool) {
 	}
 
 	bucket := getBucketName()
+	forecastPrefix := getForecastPrefix()
 	svc := getGCSService()
 	ctx := context.Background()
 
 	// Search timestamp's own date and two previous days
 	for offset := 0; offset < 3; offset++ {
 		dateFolder := tsDt.AddDate(0, 0, -offset).Format("2006-01-02")
-		prefix := fmt.Sprintf("forecasts/%s/", dateFolder)
+		prefix := fmt.Sprintf("%s/%s/", forecastPrefix, dateFolder)
 
 		resp, err := svc.Objects.List(bucket).Prefix(prefix).MaxResults(1000).Context(ctx).Do()
 		if err != nil {
@@ -120,7 +152,7 @@ func findH5Subfolder(timestamp string) (string, bool) {
 		}
 
 		for _, obj := range resp.Items {
-			m := forecastFileReFlat.FindStringSubmatch(obj.Name)
+			m := forecastFileRe.FindStringSubmatch(obj.Name)
 			if m != nil && m[1] == timestamp {
 				// Extract subfolder
 				rest := strings.TrimPrefix(obj.Name, prefix)
@@ -140,16 +172,18 @@ func findH5Subfolder(timestamp string) (string, bool) {
 // verifyCogFileReady checks that a COG file exists and has a reasonable size.
 func verifyCogFileReady(timestamp, band string) bool {
 	bucket := getBucketName()
+	prefix := getForecastPrefix()
+	fileBand := gcsBandName(band)
 	svc := getGCSService()
 	ctx := context.Background()
 
 	var blobName string
 	if h5Sub, ok := findH5Subfolder(timestamp); ok {
 		runDate := extractRunDate(h5Sub)
-		blobName = fmt.Sprintf("forecasts/%s/%s/forecast_%s_%s.tiff", runDate, h5Sub, timestamp, band)
+		blobName = fmt.Sprintf("%s/%s/%s/forecast_%s_%s.tiff", prefix, runDate, h5Sub, timestamp, fileBand)
 	} else {
 		dateFolder := fmt.Sprintf("%s-%s-%s", timestamp[:4], timestamp[4:6], timestamp[6:8])
-		blobName = fmt.Sprintf("forecasts/%s/forecast_%s_%s.tiff", dateFolder, timestamp, band)
+		blobName = fmt.Sprintf("%s/%s/forecast_%s_%s.tiff", prefix, dateFolder, timestamp, fileBand)
 	}
 
 	for attempt := 0; attempt < 3; attempt++ {
@@ -227,6 +261,7 @@ type HistoryDateResponse struct {
 
 func handleAvailable(ctx context.Context, days int, band string) (*AvailableResponse, error) {
 	bucket := getBucketName()
+	forecastPrefix := getForecastPrefix()
 	svc := getGCSService()
 	now := time.Now().UTC()
 
@@ -237,7 +272,7 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 	for i := -1; i < days; i++ {
 		d := now.AddDate(0, 0, i)
 		dateFolder := d.Format("2006-01-02")
-		datePrefix := fmt.Sprintf("forecasts/%s/", dateFolder)
+		datePrefix := fmt.Sprintf("%s/%s/", forecastPrefix, dateFolder)
 
 		// Use delimiter to list ALL subfolders (runs) for this date.
 		// No MaxResults limit here — we need every run subfolder so we can
@@ -279,7 +314,7 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 
 		// Find which date folder this run is under
 		runDate := extractRunDate(latestSub)
-		runPrefix := fmt.Sprintf("forecasts/%s/%s/", runDate, latestSub)
+		runPrefix := fmt.Sprintf("%s/%s/%s/", forecastPrefix, runDate, latestSub)
 
 		resp, err := svc.Objects.List(bucket).Prefix(runPrefix).MaxResults(1000).Context(ctx).Do()
 		if err != nil {
@@ -291,7 +326,7 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 			if m == nil {
 				continue
 			}
-			ts, foundBand := m[1], m[2]
+			ts, foundBand := m[1], canonicalBand(m[2])
 			tsToH5Subfolder.Store(ts, latestSub)
 			if timestampBands[ts] == nil {
 				timestampBands[ts] = make(map[string]bool)
@@ -305,11 +340,11 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 		}
 
 		for _, obj := range resp.Items {
-			m := forecastFileReFlat.FindStringSubmatch(obj.Name)
+			m := forecastFileRe.FindStringSubmatch(obj.Name)
 			if m == nil {
 				continue
 			}
-			ts, foundBand := m[1], m[2]
+			ts, foundBand := m[1], canonicalBand(m[2])
 			if timestampBands[ts] == nil {
 				timestampBands[ts] = make(map[string]bool)
 			}
@@ -340,12 +375,12 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 		var tiffURL string
 		if latestSub != "" {
 			runDate := extractRunDate(latestSub)
-			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/%s/forecast_%s_{band}.tiff",
-				bucket, runDate, latestSub, ts)
+			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/%s/%s/%s/forecast_%s_{band}.tiff",
+				bucket, forecastPrefix, runDate, latestSub, ts)
 		} else {
 			dateFolder := fmt.Sprintf("%s-%s-%s", ts[:4], ts[4:6], ts[6:8])
-			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/forecast_%s_{band}.tiff",
-				bucket, dateFolder, ts)
+			tiffURL = fmt.Sprintf("https://storage.googleapis.com/%s/%s/%s/forecast_%s_{band}.tiff",
+				bucket, forecastPrefix, dateFolder, ts)
 		}
 
 		result = append(result, TimestampInfo{
@@ -375,6 +410,7 @@ func handleAvailable(ctx context.Context, days int, band string) (*AvailableResp
 
 func handleHistoryDates(ctx context.Context, days int) (*HistoryDatesResponse, error) {
 	bucket := getBucketName()
+	forecastPrefix := getForecastPrefix()
 	svc := getGCSService()
 	now := time.Now().UTC()
 
@@ -383,7 +419,7 @@ func handleHistoryDates(ctx context.Context, days int) (*HistoryDatesResponse, e
 	for i := -1; i < days; i++ {
 		d := now.AddDate(0, 0, -i)
 		dateFolder := d.Format("2006-01-02")
-		datePrefix := fmt.Sprintf("forecasts/%s/", dateFolder)
+		datePrefix := fmt.Sprintf("%s/%s/", forecastPrefix, dateFolder)
 
 		resp, err := svc.Objects.List(bucket).Prefix(datePrefix).Delimiter("/").MaxResults(1).Context(ctx).Do()
 		if err != nil {
@@ -413,6 +449,7 @@ func handleHistoryDates(ctx context.Context, days int) (*HistoryDatesResponse, e
 
 func handleHistoryDateRuns(ctx context.Context, date, band string) (*HistoryDateResponse, error) {
 	bucket := getBucketName()
+	forecastPrefix := getForecastPrefix()
 	svc := getGCSService()
 
 	reqDt, err := time.Parse("2006-01-02", date)
@@ -429,10 +466,10 @@ func handleHistoryDateRuns(ctx context.Context, date, band string) (*HistoryDate
 	var runs []HistoryRun
 
 	for _, scanDate := range scanDates {
-		datePrefix := fmt.Sprintf("forecasts/%s/", scanDate)
+		datePrefix := fmt.Sprintf("%s/%s/", forecastPrefix, scanDate)
 
-		// List subfolders
-		resp, err := svc.Objects.List(bucket).Prefix(datePrefix).Delimiter("/").MaxResults(100).Context(ctx).Do()
+		// List subfolders (500 covers up to 10-min cadence for a full day)
+		resp, err := svc.Objects.List(bucket).Prefix(datePrefix).Delimiter("/").MaxResults(500).Context(ctx).Do()
 		if err != nil {
 			continue
 		}
@@ -462,7 +499,7 @@ func handleHistoryDateRuns(ctx context.Context, date, band string) (*HistoryDate
 			sort.Strings(subs)
 
 			for _, sub := range subs {
-				runPrefix := fmt.Sprintf("forecasts/%s/%s/", scanDate, sub)
+				runPrefix := fmt.Sprintf("%s/%s/%s/", forecastPrefix, scanDate, sub)
 				runTimestamps, allBands := scanRunTimestamps(ctx, svc, bucket, runPrefix, date, band, sub, scanDate)
 				if len(runTimestamps) > 0 {
 					runs = append(runs, HistoryRun{
@@ -497,20 +534,26 @@ func scanRunTimestamps(ctx context.Context, svc *storagev1.Service, bucket, pref
 		return nil, nil
 	}
 
+	forecastPrefix := getForecastPrefix()
+	wantBand := band
+	if wantBand != "any" {
+		wantBand = canonicalBand(wantBand)
+	}
+
 	tsBands := make(map[string]map[string]bool)
 	for _, obj := range resp.Items {
 		m := forecastFileRe.FindStringSubmatch(obj.Name)
 		if m == nil {
 			continue
 		}
-		ts, foundBand := m[1], m[2]
+		ts, foundBand := m[1], canonicalBand(m[2])
 
 		// Only include timestamps on the requested date
 		tsDate := fmt.Sprintf("%s-%s-%s", ts[:4], ts[4:6], ts[6:8])
 		if tsDate != reqDate {
 			continue
 		}
-		if band != "any" && foundBand != band {
+		if wantBand != "any" && foundBand != wantBand {
 			continue
 		}
 		if tsBands[ts] == nil {
@@ -539,8 +582,8 @@ func scanRunTimestamps(ctx context.Context, svc *storagev1.Service, bucket, pref
 		}
 		sort.Strings(bands)
 
-		tiffURL := fmt.Sprintf("https://storage.googleapis.com/%s/forecasts/%s/%s/forecast_%s_{band}.tiff",
-			bucket, scanDate, runTime, ts)
+		tiffURL := fmt.Sprintf("https://storage.googleapis.com/%s/%s/%s/%s/forecast_%s_{band}.tiff",
+			bucket, forecastPrefix, scanDate, runTime, ts)
 
 		if runTime != "" {
 			tsToH5Subfolder.Store(ts, runTime)
